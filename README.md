@@ -4,7 +4,34 @@ Live frame data, hitboxes and hurtboxes for **Injustice 2** (PC, Steam) Practice
 
 > **Practice mode only.** The overlay and every input feature turn themselves off in any other game mode. Never use mods online.
 
-Download the ready-to-use build from [Nexus Mods](https://www.nexusmods.com/games/injustice2/mods/13). This repository is the source code.
+Download the ready-to-use build from the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest) on this page or from [Nexus Mods](https://www.nexusmods.com/injustice2/mods/13). Both have the same file. This repository is the source code.
+
+## Install (step by step)
+
+You do not need a Nexus Mods account. Everything below comes from GitHub.
+
+1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.1.zip`. Do not take "Source code"; that is not the mod.
+2. **Unzip it.** Right-click the zip and choose **Extract All**. You get a folder named `IJ2FrameLab`.
+3. **Open the game folder.** In Steam, right-click **Injustice 2**, then **Manage** > **Browse local files**. Open `Binaries`, then `Retail`. You are in the right place if you see `Injustice2.exe`.
+4. **Add Ultimate ASI Loader.** Look for `dinput8.dll` in that folder. If it is there (for example because you use I2Hook), skip this step. If not, open the [Ultimate ASI Loader releases](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases), download `dinput8-x64.zip`, and copy the `dinput8.dll` inside it into the `Retail` folder.
+5. **Copy the mod in.** From the `IJ2FrameLab` folder, copy these three files into the same `Retail` folder:
+   - `IJ2FrameLab.asi`
+   - `IJ2FrameLab_core.dll`
+   - `IJ2FrameLab.ini`
+6. **Start the game** and go into Practice mode.
+7. **Open the options.** Pause, then pick **FRAME LAB**, right under PRACTICE OPTIONS. Do one attack and the frame data panel shows its numbers.
+
+**Updating from an older version:** replace the three files from step 5.
+
+**Uninstalling:** delete the three files from step 5 and the other `IJ2FrameLab_*` files the mod created in that folder. Leave `dinput8.dll` if other mods use it.
+
+### If it does not show up
+
+- **No overlay and no FRAME LAB row.** Check that `dinput8.dll` is in `Binaries\Retail` and that it is the 64-bit one (`dinput8-x64.zip`). Check that the three mod files are in that same folder, not in a subfolder.
+- **The files disappeared after copying.** Some antivirus programs remove `.asi` and `.dll` files from game folders. Restore them and add an exception for the folder.
+- **Windows blocked the download.** Right-click the zip, choose **Properties**, tick **Unblock**, then unzip it again.
+- **The overlay works but there is no FRAME LAB row.** Your game version has a different pause menu file. Press **F2** in Practice mode; it opens the same options screen.
+- **Still stuck.** The mod writes `IJ2FrameLab.log` next to the game. If that file does not exist, the mod was never loaded, which points to step 4 or 5. If it does exist, open an issue here and attach it.
 
 ## Features
 
