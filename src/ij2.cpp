@@ -2,9 +2,11 @@
 #include <cstring>
 #include <cmath>
 #include "ij2.h"
+#include "pausemenu.h"
 #include "memory.h"
 #include "log.h"
 #include "MinHook.h"
+#include "revnorm.h"
 #include "trace.h"
 #include "bot.h"
 #include "buffer.h"
@@ -27,6 +29,7 @@ enum {
     S_MKProcDispatch, S_Dispatch, S_FindGameInfo, S_GetInfo, S_GetObj, S_GetPos, S_CamSetPos,
     S_GetBonePos, S_GetBoneName, S_GetNames, S_SlowGameTime,
     S_CollCtor0, S_CollCtor1, S_MeleeCtor, S_ProjCtor, S_PCICtor, S_ResCtor, S_StrikeTest, S_AttachMat,
+    S_AnimClock, S_Localize,
     S_COUNT
 };
 static Sig g_sigs[S_COUNT] = {
@@ -49,6 +52,11 @@ static Sig g_sigs[S_COUNT] = {
     {"CollisionResolutionObj_Ctor", "48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 30 DB FF FF", 0, false, 0},
     {"StrikeVsHurtTest", "4C 89 4C 24 20 48 89 54 24 10 55 41 54 41 55 41 56", 0, false, 0},
     {"Attach_GetMatrix", "48 89 5C 24 18 48 89 7C 24 20 55 48 8D 6C 24 A9 48 81 EC B0 00 00 00 48 8B DA", 0, false, 0},
+    // the call the melee state machine makes to read its owner's animation clock (frames); the attack turns
+    // active when clock >= spec+0x200 and ends when clock >= spec+0x204
+    {"AnimClock", "4C 89 74 24 48 48 8B CF 0F 29 74 24 20 E8 ? ? ? ? 0F 28 F0", 14, true, 0},
+    // text lookup with fallback: const wchar_t* f(const char* section, const char* key, const wchar_t* fallback, void*)
+    {"Localize", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 83 3D ? ? ? ? 00 49 8B E9 49 8B D8 48 8B FA 48 8B F1", 0, false, 0},
 };
 
 // vtable RVAs for this build, verified at runtime through RTTI names
@@ -253,16 +261,31 @@ static void ExactPoly(const float* c, const float* ax, float R, float L, std::ve
 }
 // Projectiles / traps can exist (state 1) before and after they can hit: +0x384 is their "armed" flag
 // (Swamp Thing's log: spawned on frame 14, armed frames 25-55). Unarmed = startup (0) before, finished (2) after.
-struct ProjArm { bool everArmed = false; int age = 0, first = -1, last = -1; uint64_t seenTick = 0; };
+struct ProjArm { bool everArmed = false; int age = 0, first = -1, last = -1; uint64_t seenTick = 0;
+                 bool spawnActive = false, rawPrev = false, rawCur = false; uint64_t seenAdv = 0; uintptr_t owner = 0; };
 static std::map<std::pair<uintptr_t, int64_t>, ProjArm> g_projArm;
+static uint64_t g_advCount = 0;   // game frames seen (snapshots where the game's frame counter moved)
+// An attack object that is spawned already active (weapon normals such as Harley's bat or Superman's B1, and most projectiles)
+// cannot hit on the frame it is spawned: across the cast its first contact is one frame after the spawn, and the move list's
+// start-up / active numbers count it that way. So such an object is "active" one frame later than its raw state says:
+// start-up on its spawn frame, and still active on the frame after its last raw-active frame (see the ghost in BuildSnapshot).
 static int ProjState(const Tracked& t, int st, uint64_t tick, bool advance) {
     if (t.kind != OK_Projectile) return st;
     ProjArm& a = g_projArm[{t.ptr, (int64_t)t.createdTick}];
     int armed = mem::ReadOr<int>(t.ptr + 0x384, 1);
+    const bool raw = armed && st == 1;
     if (advance && a.seenTick != tick) {
-        a.seenTick = tick;
-        if (armed && st == 1) { if (a.first < 0) a.first = a.age; a.last = a.age; }
+        a.seenTick = tick; a.seenAdv = g_advCount;
+        if (a.age == 0) a.spawnActive = raw;
+        a.rawPrev = a.rawCur; a.rawCur = raw;
+        if (raw) { if (a.first < 0) a.first = a.age; a.last = a.age; }
         a.age++;
+    }
+    if (a.spawnActive) {
+        if (st == 4) return 4;                 // connected
+        if (a.rawPrev) { a.everArmed = true; return 1; }
+        if (st == 1) return armed ? 0 : (a.everArmed ? 2 : 0);
+        return st;
     }
     if (st != 1) return st;
     if (armed) { a.everArmed = true; return 1; }
@@ -272,6 +295,7 @@ static void ProjArmPrune(const Snapshot& s) {
     for (auto it = g_projArm.begin(); it != g_projArm.end();) {
         bool alive = false;
         for (auto& t : s.live) if (t.ptr == it->first.first && (int64_t)t.createdTick == it->first.second) { alive = true; break; }
+        if (!alive && it->second.spawnActive && it->second.rawCur && it->second.seenAdv + 1 >= g_advCount) alive = true;   // its last (delayed) active frame
         if (!alive) {
             if (g_logVerbose) Log("projarm: %llX lived %d frames, armed %d..%d", (unsigned long long)it->first.first, it->second.age, it->second.first, it->second.last);
             it = g_projArm.erase(it);
@@ -694,6 +718,7 @@ static void OnTick() {
     if (uintptr_t gi = GameInfo()) gf = mem::ReadOr<uint32_t>(gi + 0xA0, 0);
     s.frame = gf;
     s.advanced = gf != lastGf;
+    if (s.advanced) ++g_advCount;
     lastGf = gf;
     {   // game mode name, read through P1's info (only practice_mode unlocks the overlay)
         uintptr_t info0 = GetInfo(0);
@@ -813,13 +838,37 @@ static void OnTick() {
         if (!ps.obj) continue;
         ps.stateFlags = mem::ReadOr<uint32_t>(ps.obj + 0xA34, 0);
         ps.moveId = mem::ReadOr<int32_t>(ps.info + 0x2B8, -1);
+        if (g_sigs[S_AnimClock].addr) {   // game thread, obj validated through its handle this tick
+            float t = ((float (*)(uintptr_t))g_sigs[S_AnimClock].addr)(ps.obj);
+            if (t >= 0.f && t < 100000.f) ps.animT = t;
+        }
+        int64_t specTick = -1;
         for (auto& t : s.live) {
             if (t.kind == OK_PlayerCollisionInfo && mem::ReadOr<uintptr_t>(t.ptr + 0x28, 0) == ps.obj) ps.pci = t.ptr;
             if (t.kind == OK_Melee && mem::ReadOr<uintptr_t>(t.ptr + 0x330, 0) == ps.obj) {
                 if (!ps.melee || t.createdTick >= 0) { ps.melee = t.ptr; ps.meleeState = mem::ReadOr<int>(t.ptr + 0x380, -1); }
             }
             if ((t.kind == OK_Melee || t.kind == OK_CollisionObj || t.kind == OK_Projectile) && mem::ReadOr<uintptr_t>(t.ptr + 0x330, 0) == ps.obj)
+            {
                 ps.hitObjs.push_back({t.ptr, ProjState(t, mem::ReadOr<int>(t.ptr + 0x380, -1), s.tick, s.advanced)});
+                if (t.kind == OK_Projectile) g_projArm[{t.ptr, (int64_t)t.createdTick}].owner = ps.obj;
+            }
+            // every attack object (melee, shaped, projectile) runs the same clock-window state machine
+            if ((t.kind == OK_Melee || t.kind == OK_CollisionObj || t.kind == OK_Projectile) && mem::ReadOr<uintptr_t>(t.ptr + 0x330, 0) == ps.obj) {
+                int st = mem::ReadOr<int>(t.ptr + 0x380, -1);
+                uintptr_t o1 = (st == 0 || st == 1) ? mem::ReadOr<uintptr_t>(t.ptr + 0x370, 0) : 0;
+                uintptr_t o2 = o1 ? mem::ReadOr<uintptr_t>(o1 + 0x30, 0) : 0;
+                float w[2] = {};
+                // newest object wins (the previous hit's object can still be alive on the frame a string continues)
+                if (o2 && mem::ReadRaw(o2 + 0x18 + 0x200, w, sizeof(w)) && w[1] > w[0] && (!ps.specMelee || (int64_t)t.createdTick >= specTick)) {
+                    ps.specMelee = t.ptr; ps.specStart = w[0]; ps.specEnd = w[1]; specTick = (int64_t)t.createdTick;
+                }
+            }
+        }
+        // a spawned-active object that is gone is still active for one more frame (its window runs one frame behind its raw state)
+        for (auto& kv : g_projArm) {
+            const ProjArm& a = kv.second;
+            if (a.owner == ps.obj && a.spawnActive && a.rawCur && a.seenAdv + 1 == g_advCount) ps.hitObjs.push_back({kv.first.first, 1});
         }
         if (!ps.pci) ps.pci = FindPciByScan(ps.obj, ps.info);   // e.g. after a hot reload: its constructor ran before we loaded
         if (!ps.pci) continue;
@@ -923,6 +972,7 @@ static void OnTick() {
     }
     if (s.advanced) {
         bot::OnSimFrame(s);   // scripted input runs on the game thread, exactly once per simulated frame
+        revn::OnSimFrame(gf, s.p[0].stateFlags, s.p[1].stateFlags);
         std::lock_guard<std::mutex> l(g_snapMtx);
         g_frameQ.push_back(s);
         while (g_frameQ.size() > 60) g_frameQ.pop_front();
@@ -1011,6 +1061,21 @@ static bool VerifyVtable(VtDef& v) {
     return true;
 }
 
+// ---- text lookup hook: gives the FRAME LAB pause-menu row its label (the game has no text for our item and would show BUG_ME)
+static const wchar_t* (*o_Localize)(const char*, const char*, const wchar_t*, void*) = nullptr;
+static std::atomic<int> g_locLog{0};
+static const wchar_t* h_Localize(const char* section, const char* key, const wchar_t* fallback, void* a4) {
+    if (const wchar_t* ours = pm::OnTextKey(section, key)) {
+        if (g_locLog > 0) { --g_locLog; Log("loc: [%s, %s] -> ours", section ? section : "(null)", key); }
+        return ours;
+    }
+    if (revn::IsRowKey(section, key)) return revn::Label(key, o_Localize(section, revn::BaseKey(key).c_str(), fallback, a4));
+    const wchar_t* r = o_Localize(section, key, fallback, a4);
+    if (g_locLog > 0) { --g_locLog; Log("loc: [%s, %s]%s", section ? section : "(null)", key ? key : "(null)", r == fallback ? " (missing)" : ""); }
+    return r;
+}
+void LocLog(int lines) { g_locLog = lines; }
+
 static bool HookAt(uintptr_t target, void* detour, void** orig, const char* name) {
     if (!target) { Log("hook %s: target missing", name); return false; }
     MH_STATUS st = MH_CreateHook((void*)target, detour, orig);
@@ -1063,6 +1128,8 @@ bool Init() {
         HookAt(g_sigs[S_Dispatch].addr, (void*)h_Dispatch, (void**)&o_Dispatch, "Dispatch");
         HookAt(g_sigs[S_CamSetPos].addr, (void*)h_CamSetPos, (void**)&o_CamSetPos, "MKCamera::SetPosition");
         HookAt(g_sigs[S_StrikeTest].addr, (void*)h_StrikeTest, (void**)&o_StrikeTest, "StrikeVsHurtTest");
+        if (g_sigs[S_Localize].addr) HookAt(g_sigs[S_Localize].addr, (void*)h_Localize, (void**)&o_Localize, "Localize");
+        revn::InstallHooks();   // basic attacks as practice reversal choices
         const int ctorSig[6] = {S_CollCtor0, S_CollCtor1, S_MeleeCtor, S_ProjCtor, S_PCICtor, S_ResCtor};
         if (vtOk == (int)(sizeof(g_vts) / sizeof(g_vts[0]))) {
             for (int i = 0; i < 6; ++i)

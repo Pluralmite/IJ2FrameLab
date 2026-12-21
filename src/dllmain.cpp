@@ -10,6 +10,8 @@
 #include "imgui_impl_dx11.h"
 #include "config.h"
 #include "game.h"
+#include "pausemenu.h"
+#include "revnorm.h"
 #include "ui.h"
 #include "screenshot.h"
 #include "log.h"
@@ -79,12 +81,54 @@ static LRESULT CALLBACK HookedWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return CallWindowProcW(g_origWndProc, h, msg, w, l);
 }
 
+// True only when the game window really is the one in front (not the bot's "focused" stand-in) and not minimised.
+bool GameReallyInFront() {
+    HWND fg = o_GetForegroundWindow ? o_GetForegroundWindow() : GetForegroundWindow();
+    return g_hwnd && fg == g_hwnd && !IsIconic(g_hwnd);
+}
+
 static void CreateRTV(IDXGISwapChain* sc) {
     ID3D11Texture2D* back = nullptr;
     if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back)) && back) {
         g_dev->CreateRenderTargetView(back, nullptr, &g_rtv);
         back->Release();
     }
+}
+
+// What we draw into has to be the back buffer of the swap chain that is being presented, on its device. The game can
+// swap either out under us (a display mode change, leaving or entering exclusive full screen): the overlay would then
+// be drawn into a buffer nobody shows any more, and stay invisible until the game is restarted.
+static void CheckRenderTarget(IDXGISwapChain* sc) {
+    static IDXGISwapChain* lastSc = nullptr;
+    if (sc != lastSc) {
+        if (lastSc) Log("render: presenting swap chain %p (was %p)", sc, lastSc);
+        lastSc = sc;
+    }
+    ID3D11Device* dev = nullptr;
+    if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) && dev) {
+        if (dev != g_dev && g_imguiReady) {
+            Log("render: the swap chain is on another device (%p, was %p): drawing set up again", dev, g_dev);
+            ImGui_ImplDX11_Shutdown();
+            if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+            if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
+            if (g_dev) g_dev->Release();
+            g_dev = dev; dev = nullptr;
+            g_dev->GetImmediateContext(&g_ctx);
+            ImGui_ImplDX11_Init(g_dev, g_ctx);
+            CreateRTV(sc);
+        }
+        if (dev) dev->Release();
+    }
+    if (!g_rtv) return;
+    ID3D11Texture2D* back = nullptr;
+    ID3D11Resource* res = nullptr;
+    sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    g_rtv->GetResource(&res);
+    const bool stale = back && res != back;
+    if (stale) Log("render: our target was not this swap chain's back buffer (target %p, back buffer %p): made again", res, back);
+    if (res) res->Release();
+    if (back) back->Release();
+    if (stale) { g_rtv->Release(); g_rtv = nullptr; CreateRTV(sc); }
 }
 
 static bool InitImGui(IDXGISwapChain* sc) {
@@ -173,6 +217,7 @@ static HRESULT WINAPI HookedPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         if (!InitImGui(sc)) return g_origPresent(sc, sync, flags);
     }
     if (!g_rtv) CreateRTV(sc);
+    CheckRenderTarget(sc);
 
     UiHotkeys();
     bot::PollCommandFile(g_iniDir);
@@ -200,6 +245,7 @@ static HRESULT WINAPI HookedResize(IDXGISwapChain* sc, UINT n, UINT w, UINT h, D
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
     if (g_imguiReady) ImGui_ImplDX11_InvalidateDeviceObjects();
     HRESULT hr = g_origResize(sc, n, w, h, f, fl);
+    Log("render: buffers resized to %ux%u (swap chain %p, result %lX)", w, h, sc, (unsigned long)hr);
     if (g_imguiReady) ImGui_ImplDX11_CreateDeviceObjects();
     return hr;
 }
@@ -252,6 +298,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     Log("IJ2FrameLab core loading from %s (load #%d, build %s %s)", p.c_str(), g_generation + 1, __DATE__, __TIME__);
     g_cfg.Load(g_iniDir + "IJ2FrameLab.ini");
     g_cfg.baseDir = g_iniDir;
+    UiLoadOptions();
     ij2::Init();
 
     // Give the game time to create its own device first (not needed on a hot reload).
@@ -295,6 +342,8 @@ extern "C" __declspec(dllexport) int CoreStop() {
     }
     ij2::SetFrozen(false);
     g_stopping = true;                     // hooks become pass-through immediately
+    pm::Shutdown();   // put the pause-menu script back before our text hook goes away
+    revn::Shutdown();   // take our entries out of the reversal list
     MH_DisableHook(MH_ALL_HOOKS);
     Sleep(300);                            // let game threads leave our detours / trampolines
     if (g_hwnd && g_origWndProc) SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_origWndProc);

@@ -1,10 +1,12 @@
 #pragma once
 struct UiState {
-    bool classicMeter = false;   // old plain ImGui meter instead of the game-styled panel
+    int panelStyle = 0;          // frame data panel: 0 = game-styled, 1 = advanced (both players, finer detail), 2 = classic plain ImGui
     float hudScale = 1.f;
+    int panelView = 0;           // whose numbers the frame data panel shows: 0 = P1, 1 = P2, 2 = both
     bool menuOpen = false;       // advanced settings window (ImGui)
-    bool gameMenu = false;       // F2: the game-styled FRAME LAB menu (owns pad / keyboard while open)
-    int gmSel = 0;
+    bool gameMenu = false;       // the FRAME LAB options screen is open (owns pad / keyboard / mouse while it is)
+    bool labScreen = false;      // same thing, set and cleared together with gameMenu
+    int labSel = 0;
     bool showMeter = true;
     bool showP2Panel = false;
     bool showBoxes = true;
@@ -37,7 +39,9 @@ extern ImFont* g_valueFont;  // large numbers
 extern ImFont* g_menuFont;   // FRAME LAB menu items (game pause-menu size)
 bool UiCapturesInput();
 
+void UiLoadOptions();        // once at start: the options saved by the FRAME LAB screen
 void UiHotkeys();
+void UiToggleLabScreen();   // open / cancel the FRAME LAB options screen (F2 fallback, tests)
 void UiDraw(float screenW, float screenH);
 
 extern volatile bool g_reloadRequested;   // polled by the loader (hot reload)

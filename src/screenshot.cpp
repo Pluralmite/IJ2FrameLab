@@ -21,10 +21,11 @@ static std::mutex g_mtx;
 static std::string g_last, g_status;
 static ULONGLONG g_statusUntil = 0;
 
-void Request() {
-    if (g_countdown.load() == 0) g_countdown = 3;   // let the menus disappear from the frame first
+static std::atomic<bool> g_keepMenus{false};
+void Request(bool keepMenus) {
+    if (g_countdown.load() == 0) { g_keepMenus = keepMenus; g_countdown = 3; }   // let the menus disappear from the frame first
 }
-bool HidingMenus() { return g_countdown.load() > 0; }
+bool HidingMenus() { return g_countdown.load() > 0 && !g_keepMenus; }
 std::string Status() {
     std::lock_guard<std::mutex> l(g_mtx);
     return GetTickCount64() < g_statusUntil ? g_status : std::string();

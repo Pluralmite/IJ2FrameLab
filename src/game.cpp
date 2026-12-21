@@ -15,6 +15,73 @@ GameState g_game;
 
 static const size_t kHistory = 120;
 
+// ---- advanced meter bookkeeping (cells + move starts), shared by both classifiers ----
+static fc::Kind BaseKind(FState f) {
+    switch (f) {
+    case FState::Idle: return fc::Kind::Idle;
+    case FState::Startup: return fc::Kind::Startup;
+    case FState::Active: return fc::Kind::Active;
+    case FState::Recovery: return fc::Kind::Recovery;
+    case FState::Hitstun: return fc::Kind::HitStun;
+    case FState::Blockstun: return fc::Kind::BlockStun;
+    default: return fc::Kind::None;
+    }
+}
+static const size_t kCells = 240;   // 4 seconds: the advanced panel draws up to 120 at full width, more at half width
+static const int kIdleHold = 40;   // frames both fighters must be free before the advanced timeline stops
+static int g_bothIdle = 0;
+static void StageCell(PlayerMeter& m, FState f, uint32_t flags) {
+    m.stage = fc::Cell();
+    m.stage.kind = fc::Next(m.kt, BaseKind(f), flags, m.stageBack);
+    m.stage.flags = m.pendFlags;
+    m.stage.frame = (uint32_t)g_game.logicalFrame;
+    m.pendFlags = 0;
+    m.staged = true;
+}
+// Once per frame, after both fighters are classified. Like Street Fighter 6's frame meter, the timeline stands still
+// while nothing happens and starts again from the left with the next action, so the last exchange stays readable.
+static void CommitCells() {
+    bool idle = true;
+    for (PlayerMeter& m : g_game.meter) {
+        if (!m.staged) { m.stage = fc::Cell(); m.stage.frame = (uint32_t)g_game.logicalFrame; m.stageBack = 0; }
+        if ((m.stage.kind != fc::Kind::Idle && m.stage.kind != fc::Kind::None) || m.stage.flags) idle = false;
+    }
+    if (idle && ++g_bothIdle > kIdleHold) {
+        g_game.cellsHeld = true;
+    } else {
+        if (!idle) {
+            if (g_game.cellsHeld) { for (PlayerMeter& m : g_game.meter) m.cells.clear(); g_game.cellsCut = false; }
+            g_bothIdle = 0;
+            g_game.cellsHeld = false;
+        }
+        for (PlayerMeter& m : g_game.meter) {
+            for (int i = 1; i <= m.stageBack && i <= (int)m.cells.size(); ++i)
+                if (m.cells[m.cells.size() - i].kind == fc::Kind::Idle) m.cells[m.cells.size() - i].kind = fc::Kind::Down;
+            m.cells.push_back(m.stage);
+            while (m.cells.size() > kCells) { m.cells.pop_front(); g_game.cellsCut = true; }
+        }
+    }
+    for (PlayerMeter& m : g_game.meter) { m.staged = false; m.stageBack = 0; }
+}
+// a move begins `framesAgo` frames before the frame being classified (0 = this frame)
+static void MarkMoveStart(PlayerMeter& m, int framesAgo, bool chained) {
+    const uint8_t fl = fc::kMoveStart | (chained ? fc::kChained : 0);
+    if (framesAgo <= 0) m.pendFlags |= fl;
+    else if (framesAgo <= (int)m.cells.size()) {
+        m.cells[m.cells.size() - framesAgo].flags |= fl;
+        // those frames were recorded as the old move's recovery before the new move was recognised: they are its start-up
+        for (int i = 1; i <= framesAgo; ++i)
+            if (m.cells[m.cells.size() - i].kind == fc::Kind::Recovery) m.cells[m.cells.size() - i].kind = fc::Kind::Startup;
+    }
+    MeterSeg sg;
+    sg.frame = (uint32_t)g_game.logicalFrame - (uint32_t)(framesAgo > 0 ? framesAgo : 0);
+    m.segs.push_back(sg);
+    while (m.segs.size() > 16) m.segs.pop_front();
+}
+static void NameSeg(PlayerMeter& m, const std::string& name) {
+    if (!m.segs.empty() && !name.empty()) m.segs.back().name = name;
+}
+
 const char* FStateName(FState s) {
     switch (s) {
     case FState::Idle: return "Idle";
@@ -83,6 +150,7 @@ static void Classify(int idx) {
         if (!m.inMove) {
             m.inMove = true; m.seenActive = false;
             m.moveFrames = m.activeFrames = m.recoveryFrames = m.startupFrames = 0;
+            MarkMoveStart(m, 0, false);
         }
         m.moveFrames++;
         if (s.fstate == FState::Active) {
@@ -107,6 +175,7 @@ static void Classify(int idx) {
 
     m.history.push_back(s.fstate);
     while (m.history.size() > kHistory) m.history.pop_front();
+    StageCell(m, s.fstate, 0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -133,7 +202,7 @@ static void CacheLoad() {
     unsigned long long k;
     int a, b, c, d, e;
     while (fscanf(f, " %c %llx %d %d %d %d %d", &t, &k, &a, &b, &c, &d, &e) >= 3) {
-        if (t == 'C') { MoveStats m; m.valid = true; m.startup = a; m.active = b; m.recovery = c; m.total = d; g_clean[k] = m; }
+        if (t == 'D') { MoveStats m; m.valid = true; m.startup = a; m.active = b; m.recovery = c; m.total = d; g_clean[k] = m; }
         else if (t == 'G') { g_minGround[k] = a; }
         else if (t == 'P') { char pre[32] = {}; int ch2; (void)ch2; if (fscanf(f, " %31s", pre) == 1) g_prefixVotes[(uint32_t)k][pre] += 1000; }
         int ch; while ((ch = fgetc(f)) != EOF && ch != '\n') {}
@@ -223,6 +292,7 @@ static void ReportEpisode(int df) {
             e.total = A.firstMove.total;
             if (blocked) { e.blockAdv = adv; e.hasBlock = true; } else { e.hitAdv = adv; e.hasHit = true; }
         }
+        A.cancelValid = false; A.cancelUnknown = false;   // nothing was cancelled this time: do not keep showing the last cancel
     } else {
         auto it = cache.find(A.cancelFrom);
         bool have = it != cache.end() && it->second.total > 0 && (blocked ? it->second.hasBlock : it->second.hasHit);
@@ -359,6 +429,7 @@ static void DemoSample() {
         s.blockstun = st == FState::Blockstun ? 1 : 0;
         Classify(i);
     }
+    CommitCells();
     UpdateAdvantage();
 }
 
@@ -384,6 +455,8 @@ static std::string BestPrefix(uint32_t ck) {
     for (auto& kv : it->second) if (kv.second > bv) { bv = kv.second; best = kv.first; }
     return best;
 }
+static bool g_relaxed[2];           // multi-hit move: only the first hit's numbers are in the move list
+static bool AirName(const std::string& n) { return n.find("AIR") != std::string::npos; }
 static std::string g_specName[2];   // the game's own name of the special in progress (ST_LogKick ...)
 static void ResolveOfficial(int idx, MoveStats& ms, int moveId, bool hit, bool vote = true) {
     ms.off = false;
@@ -496,7 +569,9 @@ static void ResolveOfficial(int idx, MoveStats& ms, int moveId, bool hit, bool v
     ms.offName = e->name.substr(pre.size() + 1);
     ms.offType = e->type; ms.offStartup = e->startup; ms.offActive = e->active; ms.offRecovery = e->recovery;
     ms.offBlock = e->blockAdv; ms.offHit = e->hitAdv; ms.offCancel = e->cancel;
-    ms.offMismatch = std::abs(measS - e->startup) > 1 || (!hit && !ms.fromCache && (ms.active != e->active || std::abs(ms.recovery + 1 - e->recovery) > 1));
+    // air attacks end when the fighter lands, multi-hit moves list only their first hit: compare start-up only
+    bool lax = g_relaxed[idx] || AirName(e->name);
+    ms.offMismatch = std::abs(measS - e->startup) > 1 || (!lax && !hit && !ms.fromCache && (ms.active != e->active || std::abs(ms.recovery + 1 - e->recovery) > 1));
 }
 
 // Identify a hit as early as possible so its official active window can separate it from the next string hit.
@@ -554,6 +629,8 @@ static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
     m.last.recovery = m.seenActive ? m.moveFrames - m.lastActive : 0;
     m.last.total = m.moveFrames;
     m.last.fromCache = false;
+    m.last.hitOn = 0;
+    const int rawActive = m.last.active;   // hitbox frames as measured: on contact the game stops the hitbox there
     m.last.chained = chained;
     if (m.firstMoveId < 0) { m.firstMoveId = m.moveId; m.firstMove = m.last; }
     // On hit the game truncates active at contact and adds hitstop to recovery; show the clean
@@ -568,12 +645,18 @@ static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
         bool changed = it == g_clean.end() || it->second.startup != m.last.startup || it->second.active != m.last.active ||
                        it->second.recovery != m.last.recovery;
         g_clean[ck] = m.last;
-        if (changed) CacheAppend('C', ck, m.last.startup, m.last.active, m.last.recovery, m.last.total);
+        if (changed) CacheAppend('D', ck, m.last.startup, m.last.active, m.last.recovery, m.last.total);
     } else if (m.hitThisMove && m.moveId != -1) {
         auto it = g_clean.find(ck);
         if (it != g_clean.end()) { m.last = it->second; m.last.fromCache = true; m.last.chained = chained; }
     }
     bool wasHit = m.hitThisMove || m.contactThisMove;
+    const int measuredActive = m.last.active;
+    const bool exactKnown = m.segSpec && m.clockActive > 0 && m.segSpecEnd < 99999.f && !m.multiHit;
+    if (exactKnown && wasHit && !m.last.fromCache && m.last.valid && m.clockActive > m.last.active) m.last.active = m.clockActive;
+    // whiff: the full active window. On contact: the full window plus which of its frames connected.
+    if (wasHit && m.last.valid && !m.multiHit && rawActive >= 1) m.last.hitOn = rawActive > m.last.active ? m.last.active : rawActive;
+    g_relaxed[idx] = m.multiHit;
     m.hitThisMove = false;
     m.noHitbox = !m.last.valid;
     ResolveOfficial(idx, m.last, m.moveId, wasHit);
@@ -598,19 +681,31 @@ static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
             ms.offType = e->type; ms.offStartup = e->startup; ms.offActive = e->active; ms.offRecovery = e->recovery;
             ms.offBlock = e->blockAdv; ms.offHit = e->hitAdv; ms.offCancel = e->cancel;
             int measS = ms.startup - 1;
-            ms.offMismatch = std::abs(measS - e->startup) > 1 || (!wasHit && !ms.fromCache && (ms.active != e->active ||
+            bool lax = m.multiHit || AirName(e->name);
+            ms.offMismatch = std::abs(measS - e->startup) > 1 || (!lax && !wasHit && !ms.fromCache && (ms.active != e->active ||
                              (!chained && std::abs(ms.recovery + 1 - e->recovery) > 1)));
         }
     }
+    // On contact an attack without a clock window (weapon / projectile objects) is consumed, so its full window cannot be
+    // measured on that attempt: use the game's own move-list value for the total. The connecting frame stays measured.
+    if (wasHit && m.last.valid && !m.multiHit && !exactKnown && !m.last.fromCache && m.last.off && m.last.offActive > m.last.active)
+        m.last.active = m.last.offActive;
     m.prevSegName = m.segName;
+    NameSeg(m, m.last.off ? movelist::Notation(m.last.offName) : g_specName[idx]);
     char offs[160] = "";
     if (m.last.off)
         snprintf(offs, sizeof(offs), " | list %s %d/%d/%d blk %d hit %d cancel %d%s", m.last.offName.c_str(), m.last.offStartup, m.last.offActive,
                  m.last.offRecovery, m.last.offBlock, m.last.offHit, m.last.offCancel, m.last.offMismatch ? " MISMATCH" : "");
-    Log("move: P%d id %X startup %d active %d recovery %d total %d%s%s%s", idx + 1, (unsigned)m.moveId, m.last.startup, m.last.active,
-        m.last.recovery, m.last.total, chained ? " (chained)" : "", wasHit ? " (hit)" : "", offs);
+    char clk[96] = "";
+    if (m.last.hitOn) { size_t n = strlen(offs); snprintf(offs + n, sizeof(offs) - n, " hiton %d", m.last.hitOn); }
+    if (m.clockSeen) snprintf(clk, sizeof(clk), " clk[t0 %.0f win %.1f-%.1f in %d hbox %d%s]", m.clockT0, m.segSpec ? m.segSpecStart : 0.f, m.segSpec ? m.segSpecEnd : 0.f,
+                              m.clockActive, measuredActive, m.multiHit ? " multi" : "");
+    Log("move: P%d id %X startup %d active %d recovery %d total %d%s%s%s%s", idx + 1, (unsigned)m.moveId, m.last.startup, m.last.active,
+        m.last.recovery, m.last.total, chained ? " (chained)" : "", wasHit ? " (hit)" : "", offs, clk);
+    if (!m.clkTrace.empty()) Log("clktrace: %s", m.clkTrace.c_str());
 }
 
+static uint64_t g_traceTick = 0;   // frame counter of the tick being classified (diagnostics)
 static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
     PlayerSample& s = g_game.p[idx];
     s = PlayerSample();
@@ -664,14 +759,30 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
 
     // a new hitbox after this hit's active frames = the next hit of a string / a cancel. With the move-list
     // window known this is exact; otherwise require a few non-active frames in between (multi-part hitboxes).
+    // The game starts a new animation for every new move (string follow-up, cancel, special); extra hitboxes of
+    // one multi-hit move appear inside the same animation. So the animation clock going backwards is the move
+    // boundary - not the appearance of a hitbox.
+    bool clockOk = ps.animT >= 0.f && m.prevClock >= 0.f;
+    if (ps.animT >= 0.f && m.inMove) m.clockSeen = true;
+    if (clockOk && m.inMove && m.seenActive && !m.clockReset && ps.animT + 0.5f < m.prevClock) { m.clockReset = true; m.resetAt = m.moveFrames; }
     if (m.inMove && m.seenActive && newObj && attackFlag) {
-        bool split = m.segWindowEnd > 0 ? (m.moveFrames >= m.segWindowEnd) : (m.sinceActive >= 3);
+        bool split;
+        if (m.clockSeen) { split = m.clockReset; if (!split) m.multiHit = true; }
+        else split = m.segWindowEnd > 0 ? (m.moveFrames >= m.segWindowEnd) : (m.sinceActive >= 3);
         if (split) {
+            int carry = 0;   // frames already spent in the new animation before its hitbox showed up
+            if (m.clockReset && m.resetAt >= m.lastActive && m.resetAt <= m.moveFrames) { carry = m.moveFrames - m.resetAt; m.moveFrames = m.resetAt; }
+            // the cancel happened when the animation switched, not when the next hitbox appeared (checked on Batman 2 xx
+            // Anti Air Grapple on block: next move's start-up 15 - cancel advantage 11 = the 4 free frames measured)
             if (!m.canceled) { m.canceled = true; m.cancelFrom = m.moveId; m.cancelFrame = m.moveFrames; }
             FinalizeMove(idx, m, true);
+            MarkMoveStart(m, carry, true);
             bool newMove = ps.moveId != m.moveId;   // canceled / chained into a different move (jump-in -> string, normal -> special)
             m.seenActive = false; m.hitThisMove = false; m.contactThisMove = false;
             m.moveFrames = m.activeFrames = m.recoveryFrames = m.startupFrames = 0;
+            m.moveFrames = carry;
+            m.prevSpec = m.segSpec; m.prevSpecStart = m.segSpecStart; m.prevSpecEnd = m.segSpecEnd;
+            m.clockReset = false; m.multiHit = false; m.segSpec = 0; m.clockActive = 0; m.clockCounted = -1.f; m.clockClosed = false; m.clockT0 = ps.animT; m.clkTrace.clear();
             m.moveId = ps.moveId;
             m.segName.clear();
             m.segWindowEnd = -1;
@@ -718,8 +829,13 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
         if (!m.inMove) {
             m.inMove = true; m.seenActive = false; m.hitThisMove = false; m.contactThisMove = false;
             m.moveFrames = m.activeFrames = m.recoveryFrames = m.startupFrames = 0;
+            m.clockSeen = ps.animT >= 0.f; m.clockReset = false; m.multiHit = false; m.segSpec = 0; m.clockActive = 0; m.clockCounted = -1.f; m.clockClosed = false;
+            m.prevSpec = 0;
+            m.clockT0 = ps.animT; { char fb[32]; snprintf(fb, sizeof(fb), "f%llu ", (unsigned long long)g_traceTick); m.clkTrace = fb; }
             m.moveId = ps.moveId;
             m.attacked = true;
+            MarkMoveStart(m, 0, false);
+            if (g_cfg.verboseLog) Log("mstart: P%d @%llu", idx + 1, (unsigned long long)g_game.logicalFrame);   // with "mfree" / "defender free @": how late a move started
             m.sinceActive = 0;
             m.prevSegName.clear();
             m.pressAtStart = ibuf::PressSeq();
@@ -730,6 +846,19 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
             m.segWindowEnd = e ? e->startup + e->active : -1;
         }
         m.moveFrames++;
+        if (m.clkTrace.size() < 700) { char tb[24]; snprintf(tb, sizeof(tb), "%.2f%c ", ps.animT, f == FState::Active ? 'A' : f == FState::Startup ? 's' : 'r'); m.clkTrace += tb; }
+        // exact active frames of a melee attack: frames its animation clock spends inside the attack's window.
+        // Unlike the hitbox itself this is not cut short when the attack connects.
+        // (not the previous hit's attack, which can still be alive for a frame after a string continues)
+        bool sameAsPrev = ps.specMelee == m.prevSpec && ps.specStart == m.prevSpecStart && ps.specEnd == m.prevSpecEnd;
+        if (!m.segSpec && ps.specMelee && !sameAsPrev) { m.segSpec = ps.specMelee; m.segSpecStart = ps.specStart; m.segSpecEnd = ps.specEnd; m.clockActive = 0; m.clockCounted = -1.f; m.clockClosed = false; }
+        // Same test as the game (window is [start, end) with a 1e-4 tolerance). Once the clock has passed the end, or has
+        // restarted for the recovery animation, the window is over: a restarted clock must not be counted against it again.
+        if (m.segSpec && !m.clockClosed && ps.animT >= 0.f && m.segSpecEnd < 99999.f) {
+            if (ps.animT >= m.segSpecEnd - 1e-4f || (m.clockCounted >= 0.f && ps.animT + 0.5f < m.clockCounted)) m.clockClosed = true;
+            // hit-freeze in the air is slow motion (the clock creeps ~0.006 a frame): those are not new animation frames
+            else if (ps.animT > m.clockCounted + 0.25f && ps.animT >= m.segSpecStart - 1e-4f) { m.clockActive++; m.clockCounted = ps.animT; }
+        }
         if (f == FState::Active) {
             if (!m.seenActive) {
                 m.startupFrames = m.moveFrames;
@@ -759,6 +888,7 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
                         if (e) m.segWindowEnd = e->startup + e->active;
                     }
                 }
+                if (m.cur.off) NameSeg(m, movelist::Notation(m.cur.offName));
             }
             m.seenActive = true;
             m.activeFrames++;
@@ -779,11 +909,15 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
     }
     // free to act = the fighter's own state is neutral, even while a lingering projectile / trap of theirs is
     // still active (Swamp Thing's log, Deadshot's turret ...)
+    m.prevClock = ps.animT;
     bool act = f == FState::Idle || (ps.stateFlags == 0 && !m.inKnockdown && !beingHit);
     if (act && !m.wasActionable) m.actionableSince = kdForceIdleNow ? g_game.logicalFrame - 5 : g_game.logicalFrame;
+    if (act && !m.wasActionable && g_cfg.verboseLog) Log("mfree: P%d @%llu", idx + 1, (unsigned long long)g_game.logicalFrame);
     m.wasActionable = act;
     m.history.push_back(f);
     while (m.history.size() > kHistory) m.history.pop_front();
+    if (ps.contactNew && attackFlag) m.pendFlags |= fc::kContact;
+    StageCell(m, f, ps.stateFlags);
 }
 
 static bool GameTickIJ2() {
@@ -792,12 +926,14 @@ static bool GameTickIJ2() {
     for (ij2::Snapshot& sn : ij2::TakeFrames()) {
         if (sn.frame == g_lastIJ2Tick) continue;
         g_lastIJ2Tick = sn.frame;
+        g_traceTick = sn.frame;
         if (!sn.p[0].valid && !sn.p[1].valid) continue;
         g_game.logicalFrame++;
         for (int i = 0; i < 2; ++i)
             if (sn.p[i].charKey && sn.p[i].charKey != g_charKey[i]) { g_charKey[i] = sn.p[i].charKey; movelist::RequestScan(); }
         ClassifyIJ2(0, sn.p[0]);
         ClassifyIJ2(1, sn.p[1]);
+        CommitCells();
         UpdateAdvantage();
     }
     return true;
@@ -868,6 +1004,7 @@ void GameTick() {
     SamplePlayer(1, ctx);
     Classify(0);
     Classify(1);
+    CommitCells();
     UpdateAdvantage();
 }
 

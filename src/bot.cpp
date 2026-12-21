@@ -1,4 +1,8 @@
 #include "bot.h"
+#include "revnorm.h"
+#include "config.h"
+#include "memory.h"
+#include "buffer.h"
 #include "movelist.h"
 #include "ij2.h"
 #include "screenshot.h"
@@ -9,6 +13,7 @@
 #include <atomic>
 #include <mutex>
 #include <deque>
+#include <map>
 #include <vector>
 #include <cstdio>
 #include <fstream>
@@ -27,9 +32,11 @@
       stop                   abort the running script
     A new file replaces the running script. The file is deleted once read.                                   */
 
+bool GameReallyInFront();   // dllmain.cpp
+
 namespace bot {
 
-struct Step { enum K { Pad, Wait, WaitFree, Mark, Reload, Dump, RPad, RWait, Rec, Find, Geo, Peek, Names, PtrScan } k; int frames = 0; int dir = 5; uint16_t buttons = 0; std::string text; };
+struct Step { enum K { Pad, Wait, WaitFree, Mark, Reload, Dump, RPad, RWait, Rec, Find, Geo, Peek, Names, PtrScan, Sweep, Require, Scan, Poke, Shot } k; int frames = 0; int dir = 5; uint16_t buttons = 0; std::string text; };
 
 static std::mutex g_mtx;
 static std::deque<Step> g_steps;
@@ -180,8 +187,9 @@ void PollCommandFile(const std::string& dir) {
         else if (cmd == "waitfree") { st.k = Step::WaitFree; st.frames = 600; ss >> st.frames; }
         else if (cmd == "mark") { st.k = Step::Mark; std::getline(ss, st.text); }
         else if (cmd == "reload") { st.k = Step::Reload; }
+        else if (cmd == "shot") { st.k = Step::Shot; ss >> st.text; }   // screenshot at this point of the script ("screenshot" fires when the script loads)
         else if (cmd == "traceshape") { ij2::ArmShapeTrace(); continue; }
-        else if (cmd == "screenshot") { shot::Request(); continue; }
+        else if (cmd == "screenshot") { std::string w; ss >> w; shot::Request(w == "menus"); continue; }   // "screenshot menus" keeps the mod's menus in the picture
         else if (cmd == "projdump") { ij2::ArmProjDump(); continue; }
         else if (cmd == "mlscan") { movelist::RequestScan(); continue; }   // rescan the move-list tables now
         else if (cmd == "rpad") {   // real-time press (works while the game is paused): rpad <ms> <input>
@@ -191,11 +199,69 @@ void PollCommandFile(const std::string& dir) {
             if (st.frames <= 0 || !ParseInput(in, st.dir, st.buttons)) { Log("bot: line %d bad rpad command", ln); continue; }
         }
         else if (cmd == "rwait") { st.k = Step::RWait; ss >> st.frames; }
+        else if (cmd == "sweep") { st.k = Step::Sweep; ss >> st.text; }     // sweep [opponent prefix]: test every move of P1's character
+        else if (cmd == "require") { st.k = Step::Require; }                // abort the script unless a practice fight is running
+        else if (cmd == "scan") { st.k = Step::Scan; }                      // rescan the move-list tables (in sequence, unlike mlscan)
         else if (cmd == "geo") { st.k = Step::Geo; ss >> st.frames >> st.text; }   // geo <frames> <label>: per-frame geometry log (runs alongside)
         else if (cmd == "rec") { st.k = Step::Rec; ss >> st.frames >> st.text; }   // rec <frames> <label>: start per-frame object recording (runs alongside next steps)
         else if (cmd == "ptrscan") { st.k = Step::PtrScan; std::getline(ss, st.text); }   // ptrscan <lo> <hi> <label>
         else if (cmd == "names") { st.k = Step::Names; std::getline(ss, st.text); }   // names <label>: log string pointers reachable from P1 (sim-frame step)
         else if (cmd == "peek") { st.k = Step::Peek; std::getline(ss, st.text); }   // peek <hexaddr> <bytes> <label>
+        else if ((cmd == "poke" || cmd == "pinfo" || cmd == "winmin" || cmd == "winback" || cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup" || cmd == "labtoggle") && !g_cfg.testCommands) { Log("bot: line %d: '%s' is a development command (TestCommands=1 in the ini)", ln, cmd.c_str()); continue; }
+        else if (cmd == "poke") { st.k = Step::Poke; std::getline(ss, st.text); }   // RE helper: poke <hexaddr> <hexbytes> (writable heap memory only)
+        else if (cmd == "winmin" || cmd == "winback") {   // test helper: send the game window away and bring it back (what alt-tab does)
+            static HWND w = nullptr;
+            if (cmd == "winmin") {
+                HWND fg = GetForegroundWindow(); DWORD pid = 0;
+                if (fg) GetWindowThreadProcessId(fg, &pid);
+                if (pid == GetCurrentProcessId()) {
+                    w = fg;
+                    HWND shell = GetShellWindow();
+                    BOOL ok = shell ? SetForegroundWindow(shell) : FALSE;
+                    Log("bot: focus given to the desktop (%d), in front now %p (game %p)", (int)ok, GetForegroundWindow(), w);
+                }
+                else Log("bot: winmin: the game window is not in front");
+            } else if (w) {
+                HWND before = GetForegroundWindow();
+                if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
+                SwitchToThisWindow(w, TRUE);
+                Log("bot: game window brought back (in front before %p, now %p, game %p)", before, GetForegroundWindow(), w);
+            }
+            continue;
+        }
+        else if (cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup") {
+            // test helpers: the real mouse and keyboard, so only while the game window really is in front
+            if (!GameReallyInFront()) { Log("bot: '%s' refused: the game window is not in front", cmd.c_str()); continue; }
+            if (cmd == "mouse") {   // mouse <x> <y> in the game window, sent as the mouse driver would report it (raw input sees it too)
+                int x = 0, y = 0; ss >> x >> y;
+                POINT sp{x, y};
+                ClientToScreen(GetForegroundWindow(), &sp);
+                const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN), vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                in.mi.dx = (LONG)(((sp.x - vx) * 65535LL + (vw - 1) / 2) / (vw - 1)); in.mi.dy = (LONG)(((sp.y - vy) * 65535LL + (vh - 1) / 2) / (vh - 1));
+                SendInput(1, &in, sizeof(in));
+                POINT pt{}; GetCursorPos(&pt);
+                Log("bot: mouse to %d,%d in the window (screen %ld,%ld, now %ld,%ld)", x, y, sp.x, sp.y, pt.x, pt.y);
+            }
+            else if (cmd == "key" || cmd == "keyup") {   // key <vk hex>: press and hold, keyup <vk hex>: release
+                int vk = 0; ss >> std::hex >> vk >> std::dec;
+                INPUT in{}; in.type = INPUT_KEYBOARD;
+                in.ki.wVk = (WORD)vk; in.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+                if (cmd == "keyup") in.ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(1, &in, sizeof(INPUT));
+                Log("bot: %s %02X", cmd.c_str(), vk);
+            } else {
+                INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = cmd == "mdown" ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+                SendInput(1, &in, sizeof(in)); Log("bot: %s", cmd.c_str());
+            }
+            continue;
+        }
+        else if (cmd == "labtoggle") { UiToggleLabScreen(); continue; }   // test helper: what F2 does when the pause-menu row is unavailable
+        else if (cmd == "revdbg") { int a = 0; ss >> a; revn::DebugLog(a); continue; }   // test helper
+        else if (cmd == "pinfo") { unsigned o = 0, v = 0; ss >> std::hex >> o >> std::dec >> v; revn::DebugSet(o, v); continue; }   // test helper: pinfo <offset hex> <byte>
+        else if (cmd == "panelstyle") { int v = 0; ss >> v; g_ui.panelStyle = v < 0 || v > 2 ? 0 : v; continue; }   // test helper: 0 game, 1 advanced, 2 classic
+        else if (cmd == "panelview") { int v = 0; ss >> v; g_ui.panelView = v; continue; }   // test helper: 0 P1, 1 P2, 2 both
+        else if (cmd == "loclog") { int v = 0; ss >> v; ij2::LocLog(v); continue; }            // log the next N text lookups
         else if (cmd == "find") { st.k = Step::Find; std::getline(ss, st.text); }   // find i32|f32|i16|i8 v1 v2 ... : scan memory for the sequence
         else if (cmd == "dump") { st.k = Step::Dump; ss >> st.text; }
         else if (cmd == "stop") { steps.clear(); break; }
@@ -212,6 +278,7 @@ void PollCommandFile(const std::string& dir) {
     HWND fg = GetForegroundWindow();
     DWORD pid = 0;
     if (fg) GetWindowThreadProcessId(fg, &pid);
+    ibuf::SetVirtualPad(true);
     Log("bot: script loaded (%d steps), game window %s", (int)g_steps.size(),
         pid == GetCurrentProcessId() ? "focused" : "NOT focused (the game ignores pad input while in the background)");
 }
@@ -231,6 +298,106 @@ static uint16_t DirBits(int d) {
     return b;
 }
 
+
+// ---- "sweep": every normal, string, jump attack and (by trying the standard motions) special of P1's
+// character, on whiff, on hit and on block. Built from the live move-list table, so it works for whoever is
+// loaded. The opponent's AI block mode is switched through the practice pause menu (Y = defaults puts the
+// cursor on the first row, which makes the menu deterministic).
+static void BuildSweep(const std::string& oppArg, std::deque<Step>& q) {
+    // "SU" = hit + block passes; "SU+w" adds the whiff pass (clean recovery), about half as long again
+    std::string oppPrefix = oppArg.substr(0, oppArg.find('+'));
+    std::string passes = oppArg.find('+') == std::string::npos ? "" : oppArg.substr(oppArg.find('+') + 1);
+    auto add = [&](Step::K k, int frames, const char* in, const std::string& text) {
+        Step st{}; st.k = k; st.frames = frames; st.text = text;
+        if (in) ParseInput(in, st.dir, st.buttons);
+        q.push_back(st);
+    };
+    auto P = [&](int f, const std::string& in) { add(Step::Pad, f, in.c_str(), ""); };
+    auto W = [&](int f) { add(Step::Wait, f, nullptr, ""); };
+    auto WF = [&](int f) { add(Step::WaitFree, f, nullptr, ""); };
+    auto M = [&](const std::string& t) { add(Step::Mark, 0, nullptr, " " + t); };
+    auto RP = [&](int ms, const char* in) { add(Step::RPad, ms, in, ""); };
+    auto RW = [&](int ms) { add(Step::RWait, ms, nullptr, ""); };
+    auto ai = [&](int blockMode) {   // 0 = everything default (block off), 3 = block always
+        WF(600);
+        RP(120, "START"); RW(1000);
+        RP(100, "2"); RW(220); RP(100, "2"); RW(220);
+        RP(100, "A"); RW(800);
+        RP(100, "Y"); RW(450);
+        if (blockMode) { RP(100, "2"); RW(220); for (int i = 0; i < blockMode; ++i) { RP(100, "6"); RW(220); } }
+        RW(300); RP(100, "A"); RW(800);
+        RP(120, "START"); RW(900);
+        add(Step::Require, 0, nullptr, "");
+    };
+    auto reset = [&]() { RP(120, "BACK"); RW(800); WF(300); };
+
+    std::map<std::string, movelist::Entry> tab = movelist::Table();
+    std::map<std::string, int> prefixes;
+    for (auto& kv : tab) {
+        size_t u = kv.first.find('_');
+        if (u == std::string::npos || u > 4) continue;
+        prefixes[kv.first.substr(0, u)]++;
+    }
+    std::string pre;
+    for (auto& kv : prefixes) if (kv.first != oppPrefix) pre = kv.first;
+    if (pre.empty() && prefixes.count(oppPrefix)) pre = oppPrefix;   // mirror match
+    struct Mv { std::string name; std::vector<std::string> seq; bool air; };
+    std::vector<Mv> mvs;
+    static const char* kBtn[5] = {"", "X", "Y", "A", "B"};
+    for (auto& kv : tab) {
+        const std::string& n = kv.first;
+        if (pre.empty() || n.compare(0, pre.size() + 1, pre + "_") != 0) continue;
+        std::string body = n.substr(pre.size() + 1);
+        if (body.find("MB") != std::string::npos || body.find("BOUNCE") != std::string::npos) continue;
+        Mv m; m.name = n; m.air = false;
+        if (body.compare(0, 10, "AIR_ATTACK") == 0 && body.size() == 11 && body[10] >= '1' && body[10] <= '4') {
+            m.air = true; m.seq.push_back(kBtn[body[10] - '0']);
+        } else if (body.compare(0, 6, "ATTACK") == 0) {
+            std::stringstream ss(body.substr(6));
+            std::string t; bool ok = true;
+            while (ok && std::getline(ss, t, '_')) {
+                if (t.empty() || t[0] < '1' || t[0] > '4') { ok = false; break; }
+                std::string d = t.substr(1), dir;
+                if (d == "AWAY") dir = "4"; else if (d == "TOWARDS") dir = "6"; else if (d == "DOWN") dir = "2"; else if (d == "UP") dir = "8";
+                else if (!d.empty()) { ok = false; break; }
+                m.seq.push_back(dir.empty() ? std::string(kBtn[t[0] - '0']) : dir + "+" + kBtn[t[0] - '0']);
+            }
+            if (!ok || m.seq.empty()) continue;
+        } else continue;
+        mvs.push_back(m);
+    }
+    Log("bot: sweep - prefix '%s', %d normals/strings/air attacks (opponent '%s')", pre.c_str(), (int)mvs.size(), oppPrefix.c_str());
+    if (mvs.empty()) { M("SWEEPSKIP no move list"); return; }
+    auto doMove = [&](const Mv& m, const char* mode) {
+        reset();
+        if (!strcmp(mode, "whiff")) P(40, "4"); else P(50, "6");
+        W(4);
+        M(std::string("SW ") + mode + " " + m.name);
+        if (m.air) { P(4, "8"); W(7); P(3, m.seq[0]); }
+        else for (size_t i = 0; i < m.seq.size(); ++i) { P(3, m.seq[i]); if (i + 1 < m.seq.size()) W(4); }
+        WF(400); W(12);
+    };
+    auto doSpecials = [&](const char* mode) {
+        static const char* kMot[4][2] = {{"2", "4"}, {"2", "6"}, {"4", "6"}, {"2", "2"}};
+        for (auto& mo : kMot) for (int b = 1; b <= 3; ++b) {
+            reset();
+            P(30, "6"); W(4);
+            M(std::string("SW ") + mode + " " + pre + "_SP" + mo[0] + mo[1] + kBtn[b]);
+            P(2, mo[0]); P(2, mo[1]); P(2, kBtn[b]);
+            WF(500); W(12);
+        }
+    };
+    M("SWEEPCHAR " + pre);
+    ai(0);
+    if (passes.find('w') != std::string::npos) for (auto& m : mvs) doMove(m, "whiff");
+    for (auto& m : mvs) doMove(m, "hit");
+    doSpecials("hit");
+    ai(3);
+    for (auto& m : mvs) doMove(m, "block");
+    doSpecials("block");
+    ai(0);
+    M("SWEEPDONE " + pre);
+}
 static ULONGLONG g_rtEnd = 0;
 static bool g_rtStarted = false;
 // Real-time steps (menus, game paused): driven from the render thread.
@@ -239,20 +406,61 @@ void OnRenderFrame() {
     ULONGLONG now = GetTickCount64();
     while (!g_steps.empty()) {
         Step& s = g_steps.front();
-        bool rt = s.k == Step::RPad || s.k == Step::RWait || s.k == Step::Dump || s.k == Step::Mark || s.k == Step::Reload || s.k == Step::Find || s.k == Step::Peek;
+        bool rt = s.k == Step::RPad || s.k == Step::RWait || s.k == Step::Dump || s.k == Step::Mark || s.k == Step::Shot || s.k == Step::Reload || s.k == Step::Find || s.k == Step::Peek || s.k == Step::Poke ||
+                  s.k == Step::Sweep || s.k == Step::Require || s.k == Step::Scan;
         if (!rt || (g_stepStarted && !g_rtStarted)) return;   // a frame-based step is running
         if (s.k == Step::Mark) { Log("mark:%s", s.text.c_str()); g_steps.pop_front(); continue; }
+        if (s.k == Step::Shot) { shot::Request(s.text == "menus"); g_steps.pop_front(); continue; }
         if (s.k == Step::Reload) { g_reloadRequested = true; g_steps.clear(); break; }
         if (s.k == Step::Dump) { DumpMemory(s.text); g_steps.pop_front(); continue; }
         if (s.k == Step::Find) { FindSeq(s.text); g_steps.pop_front(); continue; }
+        if (s.k == Step::Scan) { movelist::RequestScan(); g_steps.pop_front(); continue; }
+        if (s.k == Step::Require) {
+            if (!ibuf::Allowed()) { Log("bot: ABORT - not in a practice fight (%d steps dropped)", (int)g_steps.size()); g_steps.clear(); break; }
+            g_steps.pop_front(); continue;
+        }
+        if (s.k == Step::Sweep) {
+            std::string opp = s.text;
+            g_steps.pop_front();
+            std::deque<Step> ex;
+            BuildSweep(opp, ex);
+            g_steps.insert(g_steps.begin(), ex.begin(), ex.end());
+            continue;
+        }
+        if (s.k == Step::Poke) {
+            std::stringstream ps(s.text);
+            std::string a, hex;
+            ps >> a >> hex;
+            uintptr_t addr = (uintptr_t)strtoull(a.c_str(), nullptr, 16);
+            std::vector<uint8_t> b;
+            for (size_t i = 0; i + 1 < hex.size(); i += 2) b.push_back((uint8_t)strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+            MEMORY_BASIC_INFORMATION mbi{};
+            bool ok = !b.empty() && VirtualQuery((void*)addr, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                      (mbi.Protect & PAGE_READWRITE) && addr + b.size() <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+            if (ok) memcpy((void*)addr, b.data(), b.size());
+            Log("bot: poke %llX %zu bytes -> %s", (unsigned long long)addr, b.size(), ok ? "written" : "REFUSED");
+            g_steps.pop_front(); continue;
+        }
         if (s.k == Step::Peek) {
             std::stringstream ps(s.text);
             std::string a, label; size_t n = 0;
             ps >> a >> n >> label;
-            uintptr_t addr = (uintptr_t)strtoull(a.c_str(), nullptr, 16);
+            // address: hex, or +RVA (game module), then any number of >OFF steps: addr = *(addr + OFF)
+            uintptr_t addr = 0;
+            {
+                std::stringstream as(a);
+                std::string tok;
+                bool first = true, ok = true;
+                while (ok && std::getline(as, tok, '>')) {
+                    if (first) { addr = tok.size() && tok[0] == '+' ? mem::ModuleBase() + (uintptr_t)strtoull(tok.c_str() + 1, nullptr, 16) : (uintptr_t)strtoull(tok.c_str(), nullptr, 16); first = false; continue; }
+                    uintptr_t q = 0; SIZE_T g = 0;
+                    ok = ReadProcessMemory(GetCurrentProcess(), (void*)(addr + (uintptr_t)strtoull(tok.c_str(), nullptr, 16)), &q, 8, &g) && g == 8;
+                    addr = ok ? q : 0;
+                }
+            }
             std::vector<uint8_t> b(n);
             SIZE_T got = 0;
-            ReadProcessMemory(GetCurrentProcess(), (void*)addr, b.data(), n, &got);
+            if (addr) ReadProcessMemory(GetCurrentProcess(), (void*)addr, b.data(), n, &got);
             FILE* f = fopen((g_dir + "IJ2FrameLab_peek_" + label + ".bin").c_str(), "wb");
             if (f) { uint64_t h = addr; fwrite(&h, 8, 1, f); fwrite(b.data(), 1, got, f); fclose(f); }
             Log("bot: peek %llX %zu bytes -> %zu read", (unsigned long long)addr, n, (size_t)got);
@@ -330,6 +538,7 @@ void OnSimFrame(const ij2::Snapshot& sn) {
             g_left = s.frames;
             g_freeRun = 0;
             if (s.k == Step::Mark) { Log("mark:%s", s.text.c_str()); g_steps.pop_front(); g_stepStarted = false; continue; }
+            if (s.k == Step::Shot) { shot::Request(s.text == "menus"); g_steps.pop_front(); g_stepStarted = false; continue; }
             if (s.k == Step::PtrScan) {
                 std::stringstream ps(s.text);
                 std::string a, b, label;

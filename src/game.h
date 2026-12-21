@@ -5,6 +5,7 @@
 #include <deque>
 #include <string>
 #include <map>
+#include "framecells.h"
 
 enum class FState : uint8_t { None, Idle, Startup, Active, Recovery, Hitstun, Blockstun };
 
@@ -25,6 +26,7 @@ struct MoveStats {
     int active = 0;
     int recovery = 0;
     int total = 0;
+    int hitOn = 0;       // when the move connected: the active frame it connected on (1 = first), else 0
     bool fromCache = false;
     bool chained = false;    // ended by chaining / canceling into another move
     // official move-list data for this move (from the game's own table), when identified
@@ -34,8 +36,18 @@ struct MoveStats {
     bool offMismatch = false;
 };
 
+struct MeterSeg { uint32_t frame = 0; std::string name; };   // a move on the advanced meter: its first frame and its name
+
 struct PlayerMeter {
     std::deque<FState> history;   // newest at back
+    // advanced meter: one richer cell per frame (same length as history), and where the recent moves began
+    std::deque<fc::Cell> cells;
+    fc::Tracker kt;
+    uint8_t pendFlags = 0;        // cell flags for the frame being classified
+    fc::Cell stage;               // this frame's cell, added to `cells` once both fighters are classified
+    int stageBack = 0;            // earlier Idle cells that turned out to be knockdown
+    bool staged = false;
+    std::deque<MeterSeg> segs;
     // current move tracking
     bool inMove = false;
     bool hitThisMove = false;
@@ -46,6 +58,21 @@ struct PlayerMeter {
     bool contactThisMove = false;
     uint32_t pressAtStart = 0;    // input press number that started the current busy period
     int segIndex = 0;             // hit number within the busy period (0 = first)          // non-active frames since the last active frame of the current move
+    // --- the game's animation clock (ij2::PlayerSnap::animT)
+    float prevClock = -1.f;       // clock on the previous frame
+    bool clockSeen = false;       // clock was readable during this move
+    bool clockReset = false;      // a new animation started since this hit's active frames
+    int resetAt = 0;              // frames of the current segment that belong to the old animation
+    bool multiHit = false;        // further hitboxes appeared inside the same animation
+    uintptr_t segSpec = 0;        // melee attack bound to the current segment
+    float segSpecStart = 0, segSpecEnd = 0;
+    int clockActive = 0;          // frames the clock spent inside that attack's active window (exact, also on hit)
+    float clockCounted = -1.f;
+    float clockT0 = -1.f;
+    bool clockClosed = false;     // the clock has left the attack window (or restarted): stop counting
+    std::string clkTrace;         // diagnostic: clock value + state letter per frame of the current move
+    uintptr_t prevSpec = 0;       // attack of the previous segment
+    float prevSpecStart = 0, prevSpecEnd = 0;
     int segWindowEnd = -1;        // official end of the current hit's active window (frames into the segment), -1 unknown
     MoveStats cur;                // move in progress: official move-list data, identified at its first active frame
     std::string segName, prevSegName;   // identified move-list name of the current / previous hit
@@ -97,6 +124,8 @@ struct GameState {
     float savedSpeed = 1.f;
     bool demoMode = false;
     std::map<int, MoveCacheEntry> moveCache[2];
+    bool cellsHeld = false;   // advanced meter: both fighters have been free for a while, the timeline is standing still
+    bool cellsCut = false;    // ... the exchange is longer than the timeline keeps: its beginning has been dropped
     int minGround = 0;   // shortest ground time seen (= no delayed wakeup)
 };
 

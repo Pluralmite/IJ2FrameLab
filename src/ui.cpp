@@ -1,4 +1,6 @@
 #include "ui.h"
+#include "pausemenu.h"
+#include "revnorm.h"
 #include "movelist.h"
 #include "config.h"
 #include "game.h"
@@ -10,7 +12,7 @@
 #include "trace.h"
 #include "buffer.h"
 #include "screenshot.h"
-#define IJ2FL_VERSION "1.0"
+#define IJ2FL_VERSION "1.1"
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -47,6 +49,7 @@ static bool KeyPressed(int vk) {
     return fired;
 }
 
+void UiToggleLabScreen();
 void UiHotkeys() {
     HWND fg = GetForegroundWindow();
     DWORD pid = 0;
@@ -56,7 +59,7 @@ void UiHotkeys() {
     bool menu = KeyPressed(g_cfg.menuKey), boxes = KeyPressed(g_cfg.boxesKey), meter = KeyPressed(g_cfg.meterKey),
          pause = KeyPressed(g_cfg.pauseKey), step = KeyPressed(g_cfg.stepKey), shotKey = KeyPressed(VK_F8), rec = KeyPressed(VK_F9), trc = KeyPressed(VK_F10), mtr = KeyPressed(VK_F11);
     if (!focused) return;
-    if (menu) g_ui.gameMenu = !g_ui.gameMenu;
+    if (menu && pm::RowUnavailable()) UiToggleLabScreen();   // only when the pause-menu row could not be added (other game version)
     if (shotKey) shot::Request();
     if (boxes) g_ui.showBoxes = !g_ui.showBoxes;
     if (meter) g_ui.showMeter = !g_ui.showMeter;
@@ -154,7 +157,7 @@ static void DrawPlayerPanel(ImDrawList* dl, int p, ImVec2 o, float k) {
         if (m.seenActive) { v1[0] = Num(m.startupFrames - 1); v1[1] = Num(m.activeFrames); v1[2] = Num(m.recoveryFrames); live1[1] = live1[2] = true; }
         else { v1[0] = Num(m.moveFrames); v1[1] = "-"; v1[2] = "-"; live1[0] = true; }
     } else if (ms.valid) {
-        v1[0] = Num(ms.startup - 1); v1[1] = Num(ms.active); v1[2] = Num(ms.recovery + 1);
+        v1[0] = Num(ms.startup - 1); v1[1] = ms.hitOn > 0 ? Num(ms.hitOn) + "/" + Num(ms.active) : Num(ms.active); v1[2] = Num(ms.recovery + 1);
     } else { v1[0] = v1[1] = v1[2] = "-"; }
     v2[0] = m.hitValid ? Adv(m.hitAdv) : "-";
     v2[1] = m.blockValid ? Adv(m.blockAdv) : "-";
@@ -173,6 +176,45 @@ static std::string HitText(const PlayerMeter& m) {
 }
 
 
+// the gaps of the last string as outlined chips ("3F", "9F  BACKDASH" ...), left to right from gx
+static void DrawGapChips(ImDrawList* dl, ImFont* uf, float k, float gx, float y, const PlayerMeter& pm, ImU32 cLabel) {
+    for (int gp : pm.gaps) {
+        char t[40];
+        snprintf(t, sizeof(t), "%dF%s", gp, gp >= g_cfg.gapArmor ? "  ARMOR" : gp >= g_cfg.gapBackdash ? "  BACKDASH" : "");
+        ImU32 gc = gp >= g_cfg.gapArmor ? IM_COL32(255, 96, 96, 255) : gp >= g_cfg.gapBackdash ? IM_COL32(250, 190, 70, 255) : cLabel;
+        float w = SpacedWidth(uf, 13 * k, t, 1.5f * k) + 16 * k;
+        dl->AddRect(ImVec2(gx, y + 2 * k), ImVec2(gx + w, y + 22 * k), gc, 2.f, 0, 1.2f);
+        SpacedText(dl, uf, 13 * k, ImVec2(gx + 8 * k, y + 5 * k), gc, t, 1.5f * k);
+        gx += w + 8 * k;
+    }
+}
+
+// ------------------------------------------------------------------ where the frame data panel sits
+// Each panel style is an ImGui window that remembers its place. FRAME LAB > MOVE / RESIZE PANEL edits the place and size
+// of the style that is showing: the panel functions report where they drew (PanelSeen) and take a new place (PanelPlace).
+struct PanelLayout {
+    bool edit = false;                 // the layout editor is open
+    bool have = false;                 // pos / size are from this frame
+    ImVec2 pos{0, 0}, size{0, 0};
+    bool setPos = false, reset = false;   // one-shot: move to newPos / back to the style's default place
+    ImVec2 newPos{0, 0};
+    bool savedValid = false;           // what cancel puts back
+    ImVec2 savedPos{0, 0};
+    float savedScale = 1.f;
+    int drag = 0;                      // 0 none, 1 moving, 2 resizing
+    ImVec2 grab{0, 0};
+    float startScale = 1.f, startW = 1.f, startX = 0.f;
+    bool fresh = true;
+};
+static PanelLayout g_pl;
+static void PanelPlace(ImVec2 def) {
+    if (g_pl.reset) { ImGui::SetNextWindowPos(def, ImGuiCond_Always); g_pl.reset = false; g_pl.setPos = false; }
+    else if (g_pl.setPos) { ImGui::SetNextWindowPos(g_pl.newPos, ImGuiCond_Always); g_pl.setPos = false; }
+    else ImGui::SetNextWindowPos(def, ImGuiCond_FirstUseEver);
+}
+static void PanelSeen() { g_pl.pos = ImGui::GetWindowPos(); g_pl.size = ImGui::GetWindowSize(); g_pl.have = true; }
+static bool PanelMouse() { return g_ui.menuOpen && !g_ui.gameMenu; }   // ImGui's own dragging: with the advanced window open and the options screen closed
+
 // ------------------------------------------------------------------ game-styled frame data panel
 // Mirrors the in-game MOVE DATA / FRAME DATA panels: steel-blue header bar with spaced caps title,
 // dark navy body, banded rows of small caps labels over large white values.
@@ -190,19 +232,26 @@ static void DrawFrameMeterGame(float sw, float sh) {
     const ImU32 cBandA = IM_COL32(30, 41, 54, 235), cBandB = IM_COL32(26, 36, 48, 235), cTitle = IM_COL32(226, 236, 244, 255);
     const ImU32 cLabel = IM_COL32(150, 180, 206, 255), cValue = IM_COL32(242, 246, 250, 255), cCyan = IM_COL32(72, 222, 248, 255);
 
-    const PlayerMeter& pm = g_game.meter[0];
-    const MoveStats ms = Shown(pm);
-    bool haveList = ms.valid && ms.off;
-    bool haveGaps = !pm.gaps.empty();
-    float H = headerH + pad + 2 * (ch + 6 * k) + pad * 0.5f + (rowLab + rowVal) * 2 + (haveList ? 28 * k : 0) + (haveGaps ? 28 * k : 0) + pad * 0.6f;
+    // which players' numbers are shown: P1 (default), P2, or both (testing something against yourself with two pads)
+    const int view = g_ui.panelView;
+    const int shown[2] = {view == 1 ? 1 : 0, 1};
+    const int nShown = view == 2 ? 2 : 1;
+    auto blockH = [&](int p) {
+        const PlayerMeter& m = g_game.meter[p];
+        const MoveStats s = Shown(m);
+        return (rowLab + rowVal) * 2 + ((s.valid && s.off) ? 28 * k : 0) + (!m.gaps.empty() ? 28 * k : 0);
+    };
+    float H = headerH + pad + 2 * (ch + 6 * k) + pad * 0.5f + pad * 0.6f;
+    for (int i = 0; i < nShown; ++i) H += blockH(shown[i]) + (i ? 16 * k : 0);
 
-    ImGui::SetNextWindowPos(ImVec2((sw - W) * 0.5f, sh * 0.70f), ImGuiCond_FirstUseEver);
+    PanelPlace(ImVec2((sw - W) * 0.5f, sh * 0.70f));
     ImGuiWindowFlags fl = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize |
                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar;
-    if (!g_ui.menuOpen) fl |= ImGuiWindowFlags_NoInputs;
+    if (!PanelMouse()) fl |= ImGuiWindowFlags_NoInputs;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
     ImGui::Begin("##framemeter_game", nullptr, fl);
+    PanelSeen();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 o = ImGui::GetCursorScreenPos();
     ImGui::Dummy(ImVec2(W, H));
@@ -234,83 +283,90 @@ static void DrawFrameMeterGame(float sw, float sh) {
     }
     y += pad * 0.5f;
 
-    // stat grid: 2 rows x 3 columns, like the move list's FRAME DATA panel
-    auto colOf = [](FState f) { return StateColor(f); };
-    char v[6][48];
-    ImU32 vc[6] = {cValue, cValue, cValue, cValue, cValue, cValue};
-    const char* lab[6] = {"START-UP", "ACTIVE", "RECOVER", "HIT ADV", "CANCEL", "TOTAL"};
-    ImU32 lc[6] = {colOf(FState::Startup), colOf(FState::Active), colOf(FState::Recovery), colOf(FState::Hitstun), cLabel, cLabel};
-    auto advCol = [&](int a) { return a > 0 ? IM_COL32(110, 236, 140, 255) : a < 0 ? IM_COL32(255, 112, 112, 255) : cValue; };
-    if (pm.inMove && !pm.seenActive) {
-        snprintf(v[0], 48, "%d", pm.moveFrames); snprintf(v[1], 48, "-"); snprintf(v[2], 48, "-"); snprintf(v[5], 48, "%d", pm.moveFrames);
-        vc[0] = cCyan;
-    } else if (ms.valid) {
-        snprintf(v[0], 48, "%d", ms.startup - 1); snprintf(v[1], 48, "%d", ms.active); snprintf(v[2], 48, "%d", ms.recovery + 1);
-        snprintf(v[5], 48, "%d", ms.total);
-    } else {
-        for (int i : {0, 1, 2, 5}) snprintf(v[i], 48, "-");
-    }
-    bool showBlock = pm.liveCell == 1 || (pm.liveCell != 0 && pm.blockValid);
-    bool showHit = pm.liveCell == 0 || (pm.liveCell != 1 && pm.hitValid);
-    if (showBlock && !showHit) { lab[3] = "BLOCK ADV"; lc[3] = colOf(FState::Blockstun); }
-    if (pm.liveCell == 0 || pm.liveCell == 1) { snprintf(v[3], 48, "%+d", pm.liveAdv); vc[3] = cCyan; }
-    else if (showHit) { snprintf(v[3], 48, "%+d", pm.hitAdv); vc[3] = advCol(pm.hitAdv); }
-    else if (showBlock) { snprintf(v[3], 48, "%+d", pm.blockAdv); vc[3] = advCol(pm.blockAdv); }
-    else snprintf(v[3], 48, "-");
-    if (ms.valid && ms.off) snprintf(v[4], 48, ms.offCancel ? "%+d" : "N/A", ms.offCancel);
-    else snprintf(v[4], 48, "-");
-    const char* sub3 = nullptr;
-    if (showHit && pm.liveCell != 0 && pm.hitKD) sub3 = pm.kdDelay > 0 ? "KNOCKDOWN  (DELAYED)" : "KNOCKDOWN";
+    // one stat block per shown player: 2 rows x 3 columns, like the move list's FRAME DATA panel
+    auto drawBlock = [&](int player, float& y) {
+        const PlayerMeter& pm = g_game.meter[player];
+        const MoveStats ms = Shown(pm);
+        const bool haveList = ms.valid && ms.off;
+        const bool haveGaps = !pm.gaps.empty();
+        const float yTop = y;
+        auto colOf = [](FState f) { return StateColor(f); };
+        char v[6][48];
+        ImU32 vc[6] = {cValue, cValue, cValue, cValue, cValue, cValue};
+        const char* lab[6] = {"START-UP", "ACTIVE", "RECOVER", "HIT ADV", "CANCEL", "TOTAL"};
+        ImU32 lc[6] = {colOf(FState::Startup), colOf(FState::Active), colOf(FState::Recovery), colOf(FState::Hitstun), cLabel, cLabel};
+        auto advCol = [&](int a) { return a > 0 ? IM_COL32(110, 236, 140, 255) : a < 0 ? IM_COL32(255, 112, 112, 255) : cValue; };
+        if (pm.inMove && !pm.seenActive) {
+            snprintf(v[0], 48, "%d", pm.moveFrames); snprintf(v[1], 48, "-"); snprintf(v[2], 48, "-"); snprintf(v[5], 48, "%d", pm.moveFrames);
+            vc[0] = cCyan;
+        } else if (ms.valid) {
+            snprintf(v[0], 48, "%d", ms.startup - 1); if (ms.hitOn > 0) snprintf(v[1], 48, "%d/%d", ms.hitOn, ms.active); else snprintf(v[1], 48, "%d", ms.active);
+            snprintf(v[2], 48, "%d", ms.recovery + 1);
+            snprintf(v[5], 48, "%d", ms.total);
+        } else {
+            for (int i : {0, 1, 2, 5}) snprintf(v[i], 48, "-");
+        }
+        bool showBlock = pm.liveCell == 1 || (pm.liveCell != 0 && pm.blockValid);
+        bool showHit = pm.liveCell == 0 || (pm.liveCell != 1 && pm.hitValid);
+        if (showBlock && !showHit) { lab[3] = "BLOCK ADV"; lc[3] = colOf(FState::Blockstun); }
+        if (pm.liveCell == 0 || pm.liveCell == 1) { snprintf(v[3], 48, "%+d", pm.liveAdv); vc[3] = cCyan; }
+        else if (showHit) { snprintf(v[3], 48, "%+d", pm.hitAdv); vc[3] = advCol(pm.hitAdv); }
+        else if (showBlock) { snprintf(v[3], 48, "%+d", pm.blockAdv); vc[3] = advCol(pm.blockAdv); }
+        else snprintf(v[3], 48, "-");
+        if (ms.valid && ms.off) snprintf(v[4], 48, ms.offCancel ? "%+d" : "N/A", ms.offCancel);
+        else snprintf(v[4], 48, "-");
+        const char* sub3 = nullptr;
+        if (showHit && pm.liveCell != 0 && pm.hitKD) sub3 = pm.kdDelay > 0 ? "KNOCKDOWN  (DELAYED)" : "KNOCKDOWN";
 
-    float colW = (W - pad * 2) / 3.f;
-    for (int r = 0; r < 2; ++r) {
-        float ry = y + r * (rowLab + rowVal);
-        dl->AddRectFilled(ImVec2(o.x + pad, ry), ImVec2(o.x + W - pad, ry + rowLab), cBandA);
-        dl->AddRectFilled(ImVec2(o.x + pad, ry + rowLab), ImVec2(o.x + W - pad, ry + rowLab + rowVal), cBandB);
-        for (int c = 0; c < 3; ++c) {
-            int i = r * 3 + c;
-            float cx = o.x + pad + colW * c + colW * 0.5f;
-            float lw = SpacedWidth(uf, ls, lab[i], 2.f * k);
-            SpacedText(dl, uf, ls, ImVec2(cx - lw * 0.5f, ry + (rowLab - ls) * 0.5f), lc[i], lab[i], 2.f * k);
-            ImVec2 vsz = vf->CalcTextSizeA(vs, FLT_MAX, 0.f, v[i]);
-            dl->AddText(vf, vs, ImVec2(cx - vsz.x * 0.5f, ry + rowLab + (rowVal - vsz.y) * 0.5f), vc[i], v[i]);
-            if (i == 3 && sub3) {
-                float sw2 = SpacedWidth(uf, 12 * k, sub3, 1.5f * k);
-                SpacedText(dl, uf, 12 * k, ImVec2(cx + vsz.x * 0.5f + 8 * k, ry + rowLab + (rowVal - 12 * k) * 0.5f), lc[3], sub3, 1.5f * k);
-                (void)sw2;
+        float colW = (W - pad * 2) / 3.f;
+        for (int r = 0; r < 2; ++r) {
+            float ry = y + r * (rowLab + rowVal);
+            dl->AddRectFilled(ImVec2(o.x + pad, ry), ImVec2(o.x + W - pad, ry + rowLab), cBandA);
+            dl->AddRectFilled(ImVec2(o.x + pad, ry + rowLab), ImVec2(o.x + W - pad, ry + rowLab + rowVal), cBandB);
+            for (int c = 0; c < 3; ++c) {
+                int i = r * 3 + c;
+                float cx = o.x + pad + colW * c + colW * 0.5f;
+                float lw = SpacedWidth(uf, ls, lab[i], 2.f * k);
+                SpacedText(dl, uf, ls, ImVec2(cx - lw * 0.5f, ry + (rowLab - ls) * 0.5f), lc[i], lab[i], 2.f * k);
+                ImVec2 vsz = vf->CalcTextSizeA(vs, FLT_MAX, 0.f, v[i]);
+                dl->AddText(vf, vs, ImVec2(cx - vsz.x * 0.5f, ry + rowLab + (rowVal - vsz.y) * 0.5f), vc[i], v[i]);
+                if (i == 3 && sub3) {
+                    float sw2 = SpacedWidth(uf, 12 * k, sub3, 1.5f * k);
+                    SpacedText(dl, uf, 12 * k, ImVec2(cx + vsz.x * 0.5f + 8 * k, ry + rowLab + (rowVal - 12 * k) * 0.5f), lc[3], sub3, 1.5f * k);
+                    (void)sw2;
+                }
             }
         }
-    }
-    y += (rowLab + rowVal) * 2 + 6 * k;
+        y += (rowLab + rowVal) * 2 + 6 * k;
 
-    // move list line
-    if (haveList) {
-        char t[200];
-        snprintf(t, sizeof(t), "%s  (%s)   %d / %d / %d   BLOCK %+d   HIT %+d", movelist::Notation(ms.offName).c_str(), movelist::TypeName(ms.offType), ms.offStartup,
-                 ms.offActive, ms.offRecovery, ms.offBlock, ms.offHit);
-        SpacedText(dl, uf, 12 * k, ImVec2(o.x + pad, y + 6 * k), cLabel, "MOVE LIST", 2.f * k);
-        dl->AddText(uf, ls, ImVec2(o.x + pad + 96 * k, y + 4 * k), cValue, t);
-        if (ms.offMismatch) {
-            const char* md = "MEASURED DIFFERS";
-            float mw = SpacedWidth(uf, 12 * k, md, 1.5f * k);
-            SpacedText(dl, uf, 12 * k, ImVec2(o.x + W - pad - mw, y + 6 * k), IM_COL32(255, 160, 70, 255), md, 1.5f * k);
+        // move list line
+        if (haveList) {
+            char t[200];
+            snprintf(t, sizeof(t), "%s  (%s)   %d / %d / %d   BLOCK %+d   HIT %+d", movelist::Notation(ms.offName).c_str(), movelist::TypeName(ms.offType), ms.offStartup,
+                     ms.offActive, ms.offRecovery, ms.offBlock, ms.offHit);
+            SpacedText(dl, uf, 12 * k, ImVec2(o.x + pad, y + 6 * k), cLabel, "MOVE LIST", 2.f * k);
+            dl->AddText(uf, ls, ImVec2(o.x + pad + 96 * k, y + 4 * k), cValue, t);
+            if (ms.offMismatch) {
+                const char* md = "MEASURED DIFFERS";
+                float mw = SpacedWidth(uf, 12 * k, md, 1.5f * k);
+                SpacedText(dl, uf, 12 * k, ImVec2(o.x + W - pad - mw, y + 6 * k), IM_COL32(255, 160, 70, 255), md, 1.5f * k);
+            }
+            y += 28 * k;
         }
-        y += 28 * k;
-    }
-    // gaps
-    if (haveGaps) {
-        SpacedText(dl, uf, 12 * k, ImVec2(o.x + pad, y + 6 * k), cLabel, pm.gapsBlocked ? "GAPS ON BLOCK" : "GAPS ON HIT", 2.f * k);
-        float gx = o.x + pad + 130 * k;
-        for (int gp : pm.gaps) {
-            char t[40];
-            snprintf(t, sizeof(t), "%dF%s", gp, gp >= g_cfg.gapArmor ? "  ARMOR" : gp >= g_cfg.gapBackdash ? "  BACKDASH" : "");
-            ImU32 gc = gp >= g_cfg.gapArmor ? IM_COL32(255, 96, 96, 255) : gp >= g_cfg.gapBackdash ? IM_COL32(250, 190, 70, 255) : cLabel;
-            float w = SpacedWidth(uf, 13 * k, t, 1.5f * k) + 16 * k;
-            dl->AddRect(ImVec2(gx, y + 2 * k), ImVec2(gx + w, y + 22 * k), gc, 2.f, 0, 1.2f);
-            SpacedText(dl, uf, 13 * k, ImVec2(gx + 8 * k, y + 5 * k), gc, t, 1.5f * k);
-            gx += w + 8 * k;
+        // gaps
+        if (haveGaps) {
+            SpacedText(dl, uf, 12 * k, ImVec2(o.x + pad, y + 6 * k), cLabel, pm.gapsBlocked ? "GAPS ON BLOCK" : "GAPS ON HIT", 2.f * k);
+            DrawGapChips(dl, uf, k, o.x + pad + 130 * k, y, pm, cLabel);
+            y += 28 * k;
         }
-        y += 28 * k;
+        if (view != 0) {   // say whose numbers these are
+            ImU32 pc = player == 0 ? IM_COL32(245, 202, 82, 255) : IM_COL32(90, 204, 246, 255);
+            SpacedText(dl, uf, ls, ImVec2(o.x + pad + 8 * k, yTop + (rowLab - ls) * 0.5f), pc, player == 0 ? "P1" : "P2", 2.f * k);
+        }
+    };
+    for (int i = 0; i < nShown; ++i) {
+        if (i) y += 10 * k;
+        drawBlock(shown[i], y);
     }
     // frame + accent lines
     dl->AddRect(o, ImVec2(o.x + W, o.y + H), cBorder, 0.f, 0, 1.f);
@@ -319,16 +375,296 @@ static void DrawFrameMeterGame(float sw, float sh) {
     ImGui::PopStyleVar(2);
 }
 
+// ------------------------------------------------------------------ advanced frame data panel
+// PANEL STYLE = ADVANCED. Both players, one cell per frame with finer kinds than the game-styled panel (hit stun,
+// block stun, knockdown, get-up and other movement each have a colour), the length of every segment under it, gaps
+// outlined on the defender's row, where each move began and what it was, the frame an attack connected on, and a
+// table of measured numbers next to the move list's.
+static ImU32 KindColor(fc::Kind kd) {
+    switch (kd) {
+    case fc::Kind::Idle: return IM_COL32(38, 50, 64, 255);
+    case fc::Kind::Startup: return IM_COL32(72, 206, 140, 255);
+    case fc::Kind::Active: return IM_COL32(238, 70, 84, 255);
+    case fc::Kind::Recovery: return IM_COL32(64, 150, 240, 255);
+    case fc::Kind::HitStun: return IM_COL32(244, 200, 72, 255);
+    case fc::Kind::BlockStun: return IM_COL32(232, 140, 52, 255);
+    case fc::Kind::Down: return IM_COL32(150, 112, 226, 255);
+    case fc::Kind::GetUp: return IM_COL32(86, 196, 200, 255);
+    case fc::Kind::Busy: return IM_COL32(112, 126, 144, 255);
+    case fc::Kind::Cine: return IM_COL32(168, 74, 132, 255);
+    default: return IM_COL32(24, 32, 42, 200);
+    }
+}
+
+static void DrawFrameMeterAdvanced(float sw, float sh) {
+    const float k = g_ui.hudScale;
+    // up to 120 frames at full width; a longer exchange (up to 240 frames) is drawn at half width so it still fits whole
+    // (the free frames both fighters end on do not count: they may run off the right edge)
+    size_t nCells = g_game.meter[0].cells.size() < g_game.meter[1].cells.size() ? g_game.meter[0].cells.size() : g_game.meter[1].cells.size();
+    size_t tail = 0;
+    while (tail < nCells && g_game.meter[0].cells[nCells - 1 - tail].kind == fc::Kind::Idle && g_game.meter[1].cells[nCells - 1 - tail].kind == fc::Kind::Idle) ++tail;
+    const bool dense = nCells > 120 && nCells - tail > 112;
+    const int cells = dense ? 240 : 120;
+    const float pad = 14 * k, cg = 1 * k, cw = (dense ? 3 : 7) * k, ch = 18 * k, labelW = 30 * k;
+    const float W = labelW + 120 * 8 * k + pad * 2;
+    const float headerH = 30 * k, nameH = 16 * k, numH = 16 * k, rowGap = 4 * k;
+    const float legendH = 18 * k, thH = 21 * k, valH = 29 * k, listH = 20 * k, gapsH = 26 * k, rawH = 20 * k;
+    ImFont* uf = g_uiFont ? g_uiFont : ImGui::GetFont();
+    ImFont* vf = g_valueFont ? g_valueFont : uf;
+    const float ts = 17 * k, ns = 12.5f * k, ls = 12 * k;
+
+    const ImU32 cBody = IM_COL32(22, 30, 40, 236), cHeader = IM_COL32(62, 96, 121, 245), cBorder = IM_COL32(70, 102, 128, 255);
+    const ImU32 cBandA = IM_COL32(30, 41, 54, 235), cBandB = IM_COL32(26, 36, 48, 235), cTitle = IM_COL32(226, 236, 244, 255);
+    const ImU32 cLabel = IM_COL32(150, 180, 206, 255), cValue = IM_COL32(242, 246, 250, 255), cCyan = IM_COL32(72, 222, 248, 255);
+    const ImU32 cDim = IM_COL32(116, 142, 166, 255), cWhite = IM_COL32(255, 255, 255, 255);
+    const ImU32 cPlayer[2] = {IM_COL32(245, 202, 82, 255), IM_COL32(90, 204, 246, 255)};
+
+    int gapRows = 0;
+    for (int p = 0; p < 2; ++p) gapRows += !g_game.meter[p].gaps.empty();
+    const float H = headerH + pad + 2 * (nameH + ch + numH) + rowGap + 4 * k + legendH * 2 + 8 * k + thH + 2 * (valH + listH) + gapRows * gapsH + 4 * k + rawH + pad * 0.5f;
+
+    // above the super meters, with room for both players' gap rows to appear without moving the panel
+    float py = sh * 0.64f;
+    const float pyMax = sh - (H + (2 - gapRows) * gapsH) - 10 * k;
+    if (py > pyMax) py = pyMax;
+    PanelPlace(ImVec2((sw - W) * 0.5f, py > 8 ? py : 8));
+    ImGuiWindowFlags fl = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize |
+                          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar;
+    if (!PanelMouse()) fl |= ImGuiWindowFlags_NoInputs;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+    ImGui::Begin("##frameadv", nullptr, fl);
+    PanelSeen();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 o = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(W, H));
+
+    dl->AddRectFilled(o, ImVec2(o.x + W, o.y + H), cBody);
+    dl->AddRectFilled(o, ImVec2(o.x + W, o.y + headerH), cHeader);
+    const char* title = "ADVANCED FRAME DATA";
+    float tw = SpacedWidth(uf, ts, title, 4.5f * k);
+    SpacedText(dl, uf, ts, ImVec2(o.x + (W - tw) * 0.5f, o.y + (headerH - ts) * 0.5f), cTitle, title, 4.5f * k);
+    if (g_game.paused || ij2::Frozen()) SpacedText(dl, uf, 15 * k, ImVec2(o.x + pad, o.y + (headerH - 15 * k) * 0.5f), cCyan, "FROZEN", 2.f * k);
+    else if (g_game.cellsHeld) SpacedText(dl, uf, ls, ImVec2(o.x + pad, o.y + (headerH - ls) * 0.5f), cTitle, "HOLDING THE LAST EXCHANGE", 1.5f * k);
+    {
+        const char* hint = dense ? "1 CELL = 1 FRAME (HALF WIDTH)" : "1 CELL = 1 FRAME";
+        float hw = SpacedWidth(uf, ls, hint, 1.5f * k);
+        SpacedText(dl, uf, ls, ImVec2(o.x + W - pad - hw, o.y + (headerH - ls) * 0.5f), cTitle, hint, 1.5f * k);
+    }
+
+    // ---- timelines
+    float y = o.y + headerH + pad;
+    const float x0 = o.x + pad + labelW, step = cw + cg;
+    for (int p = 0; p < 2; ++p) {
+        const PlayerMeter& m = g_game.meter[p];
+        const int vis = (int)(m.cells.size() < (size_t)cells ? m.cells.size() : (size_t)cells);   // from the start of the exchange
+        std::vector<fc::Cell> row(m.cells.begin(), m.cells.begin() + vis);
+        const float yBar = y + nameH, yNum = yBar + ch + 2 * k;
+        dl->AddText(uf, 15 * k, ImVec2(o.x + pad, yBar + (ch - 15 * k) * 0.5f), cPlayer[p], p == 0 ? "P1" : "P2");
+        for (int i = 0; i < cells; ++i) {
+            ImVec2 a(x0 + i * step, yBar), b(a.x + cw, a.y + ch);
+            dl->AddRectFilled(a, b, KindColor(i < vis ? row[i].kind : fc::Kind::None));
+            if (i % (dense ? 20 : 10) == (dense ? 19 : 9)) dl->AddLine(ImVec2(b.x + cg * 0.5f, yBar - 2 * k), ImVec2(b.x + cg * 0.5f, b.y + 2 * k), IM_COL32(110, 140, 166, 120), 1.f);
+        }
+        // segment lengths; free frames are only counted when they are a gap between two stuns
+        for (const fc::Run& r : fc::Runs(row.data(), vis)) {
+            const float xa = x0 + r.first * step, xb = x0 + (r.first + r.count) * step - cg;
+            if (r.gap) dl->AddRect(ImVec2(xa - 1.5f * k, yBar - 1.5f * k), ImVec2(xb + 1.5f * k, yBar + ch + 1.5f * k), cCyan, 0.f, 0, 1.6f * k);
+            const bool counted = r.gap || (r.kind != fc::Kind::Idle && r.kind != fc::Kind::None);
+            const bool cutOff = r.first == 0 && g_game.cellsCut;   // its beginning has been dropped: the length is not known
+            if (!counted || cutOff) continue;
+            char t[12];
+            snprintf(t, sizeof(t), "%d", r.count);
+            ImVec2 sz = uf->CalcTextSizeA(ns, FLT_MAX, 0.f, t);
+            if (sz.x > (xb - xa) + 3 * k) continue;          // too narrow for its number: leave it out
+            dl->AddText(uf, ns, ImVec2((xa + xb - sz.x) * 0.5f, yNum), r.gap ? cCyan : KindColor(r.kind), t);
+        }
+        // move starts (white; cyan when the move cut the previous one short) and the frame an attack connected on
+        for (int i = 0; i < vis; ++i) {
+            const float xa = x0 + i * step;
+            if (row[i].flags & fc::kMoveStart)
+                dl->AddLine(ImVec2(xa - cg * 0.5f, y + 1 * k), ImVec2(xa - cg * 0.5f, yBar + ch), (row[i].flags & fc::kChained) ? cCyan : cWhite, 1.6f * k);
+            if (row[i].flags & fc::kContact) {
+                ImVec2 c(xa + cw * 0.5f, yBar + ch * 0.5f);
+                dl->AddCircleFilled(c, 3.3f * k, IM_COL32(10, 14, 20, 255), 12);
+                dl->AddCircleFilled(c, 2.3f * k, cWhite, 12);
+            }
+        }
+        // move names above their first frame, clipped at the next move
+        if (vis > 0) {
+            const uint32_t f0 = row[0].frame;
+            std::vector<std::pair<int, const MeterSeg*>> vs;
+            for (const MeterSeg& sg : m.segs) {
+                const uint32_t d = sg.frame - f0;
+                if (d < (uint32_t)vis && row[d].frame == sg.frame) vs.push_back({(int)d, &sg});
+            }
+            for (size_t j = 0; j < vs.size(); ++j) {
+                if (vs[j].second->name.empty()) continue;
+                const float xs = x0 + vs[j].first * step + 3 * k;
+                const float xe = j + 1 < vs.size() ? x0 + vs[j + 1].first * step - 3 * k : o.x + W - pad;
+                if (xe <= xs) continue;
+                dl->PushClipRect(ImVec2(xs, y), ImVec2(xe, y + nameH), true);
+                dl->AddText(uf, ns, ImVec2(xs, y + 1 * k), cValue, vs[j].second->name.c_str());
+                dl->PopClipRect();
+            }
+        }
+        y += nameH + ch + numH + (p == 0 ? rowGap : 0);
+    }
+    y += 4 * k;
+
+    // ---- legend
+    {
+        static const fc::Kind kinds[] = {fc::Kind::Startup, fc::Kind::Active, fc::Kind::Recovery, fc::Kind::HitStun,
+                                         fc::Kind::BlockStun, fc::Kind::Down, fc::Kind::GetUp, fc::Kind::Busy, fc::Kind::Cine};
+        const float fs = 11 * k, sp = 1.2f * k;
+        float x = o.x + pad;
+        for (fc::Kind kd : kinds) {
+            dl->AddRectFilled(ImVec2(x, y + 4 * k), ImVec2(x + 9 * k, y + 13 * k), KindColor(kd));
+            SpacedText(dl, uf, fs, ImVec2(x + 14 * k, y + 3 * k), cLabel, fc::Label(kd), sp);
+            x += 14 * k + SpacedWidth(uf, fs, fc::Label(kd), sp) + 16 * k;
+        }
+        y += legendH;
+        x = o.x + pad;
+        auto item = [&](int what, const char* text) {
+            if (what == 0 || what == 1) dl->AddLine(ImVec2(x + 4 * k, y + 2 * k), ImVec2(x + 4 * k, y + 15 * k), what ? cCyan : cWhite, 1.6f * k);
+            else if (what == 2) { dl->AddCircleFilled(ImVec2(x + 4.5f * k, y + 8.5f * k), 3.3f * k, IM_COL32(10, 14, 20, 255), 12); dl->AddCircleFilled(ImVec2(x + 4.5f * k, y + 8.5f * k), 2.3f * k, cWhite, 12); }
+            else dl->AddRect(ImVec2(x, y + 4 * k), ImVec2(x + 9 * k, y + 13 * k), cCyan, 0.f, 0, 1.6f * k);
+            SpacedText(dl, uf, fs, ImVec2(x + 14 * k, y + 3 * k), cLabel, text, sp);
+            x += 14 * k + SpacedWidth(uf, fs, text, sp) + 18 * k;
+        };
+        item(0, "MOVE STARTS");
+        item(1, "FOLLOW-UP OR CANCEL");
+        item(2, "CONNECTED");
+        item(3, "GAP: FREE BETWEEN TWO STUNS");
+        SpacedText(dl, uf, fs, ImVec2(x, y + 3 * k), cDim, "NUMBERS UNDER A BAR = FRAMES", sp);
+        y += legendH + 8 * k;
+    }
+
+    // ---- table: measured numbers, and the move list's under them
+    {
+        const float tx = o.x + pad, tW = W - pad * 2, xMove = tx + 44 * k, xNum = tx + tW * 0.31f, colW = (tx + tW - xNum) / 7.f;
+        static const char* const head[7] = {"START-UP", "ACTIVE", "RECOVER", "TOTAL", "ON HIT", "ON BLOCK", "CANCEL ADV"};
+        const ImU32 hc[7] = {KindColor(fc::Kind::Startup), KindColor(fc::Kind::Active), KindColor(fc::Kind::Recovery), cLabel,
+                             KindColor(fc::Kind::HitStun), KindColor(fc::Kind::BlockStun), cLabel};
+        auto advCol = [&](int a) { return a > 0 ? IM_COL32(110, 236, 140, 255) : a < 0 ? IM_COL32(255, 112, 112, 255) : cValue; };
+        dl->AddRectFilled(ImVec2(tx, y), ImVec2(tx + tW, y + thH), cBandA);
+        SpacedText(dl, uf, ls, ImVec2(xMove, y + (thH - ls) * 0.5f), cLabel, "MOVE", 2.f * k);
+        for (int c = 0; c < 7; ++c) {
+            float w = SpacedWidth(uf, ls, head[c], 1.6f * k);
+            SpacedText(dl, uf, ls, ImVec2(xNum + colW * (c + 0.5f) - w * 0.5f, y + (thH - ls) * 0.5f), hc[c], head[c], 1.6f * k);
+        }
+        y += thH;
+        for (int p = 0; p < 2; ++p) {
+            const PlayerMeter& pm = g_game.meter[p];
+            const MoveStats ms = Shown(pm);
+            const bool haveList = ms.valid && ms.off;
+            dl->AddRectFilled(ImVec2(tx, y), ImVec2(tx + tW, y + valH), cBandB);
+            dl->AddRectFilled(ImVec2(tx, y + valH), ImVec2(tx + tW, y + valH + listH), cBandA);
+            dl->AddText(uf, 16 * k, ImVec2(tx + 8 * k, y + (valH - 16 * k) * 0.5f), cPlayer[p], p == 0 ? "P1" : "P2");
+            // measured
+            char v[7][24];
+            ImU32 vc[7] = {cValue, cValue, cValue, cValue, cValue, cValue, cValue};
+            if (pm.inMove && !pm.seenActive) {
+                snprintf(v[0], 24, "%d", pm.moveFrames); snprintf(v[1], 24, "-"); snprintf(v[2], 24, "-"); snprintf(v[3], 24, "%d", pm.moveFrames);
+                vc[0] = cCyan;
+            } else if (ms.valid) {
+                snprintf(v[0], 24, "%d", ms.startup - 1);
+                if (ms.hitOn > 0) snprintf(v[1], 24, "%d/%d", ms.hitOn, ms.active); else snprintf(v[1], 24, "%d", ms.active);
+                snprintf(v[2], 24, "%d", ms.recovery + 1);
+                snprintf(v[3], 24, "%d", ms.total);
+            } else {
+                for (int i = 0; i < 4; ++i) snprintf(v[i], 24, "-");
+            }
+            if (pm.liveCell == 0) { snprintf(v[4], 24, "%+d", pm.liveAdv); vc[4] = cCyan; }
+            else if (pm.hitValid && pm.liveCell != 1) { snprintf(v[4], 24, pm.hitKD ? "%+d KD" : "%+d", pm.hitAdv); vc[4] = advCol(pm.hitAdv); }
+            else snprintf(v[4], 24, "-");
+            if (pm.liveCell == 1) { snprintf(v[5], 24, "%+d", pm.liveAdv); vc[5] = cCyan; }
+            else if (pm.blockValid && pm.liveCell != 0) { snprintf(v[5], 24, "%+d", pm.blockAdv); vc[5] = advCol(pm.blockAdv); }
+            else snprintf(v[5], 24, "-");
+            if (pm.cancelValid) { snprintf(v[6], 24, "%+d", pm.cancelAdv); vc[6] = advCol(pm.cancelAdv); }
+            else { snprintf(v[6], 24, pm.cancelUnknown ? "?" : "-"); if (pm.cancelUnknown) vc[6] = cDim; }
+            std::string name = haveList ? movelist::Notation(ms.offName) : std::string();
+            if (name.empty() && !pm.segs.empty() && (pm.inMove || ms.valid)) name = pm.segs.back().name;
+            if (name.empty()) name = "-";
+            dl->PushClipRect(ImVec2(xMove, y), ImVec2(xNum - 6 * k, y + valH), true);
+            dl->AddText(uf, 17 * k, ImVec2(xMove, y + (valH - 17 * k) * 0.5f), cValue, name.c_str());
+            dl->PopClipRect();
+            for (int c = 0; c < 7; ++c) {
+                ImVec2 sz = vf->CalcTextSizeA(21 * k, FLT_MAX, 0.f, v[c]);
+                dl->AddText(vf, 21 * k, ImVec2(xNum + colW * (c + 0.5f) - sz.x * 0.5f, y + (valH - sz.y) * 0.5f), vc[c], v[c]);
+            }
+            y += valH;
+            // move list
+            const float fs = 13 * k;
+            SpacedText(dl, uf, 11 * k, ImVec2(xMove, y + (listH - 11 * k) * 0.5f), cDim, "MOVE LIST", 1.5f * k);
+            if (haveList) {
+                float lx = xMove + SpacedWidth(uf, 11 * k, "MOVE LIST", 1.5f * k) + 12 * k;
+                dl->AddText(uf, fs, ImVec2(lx, y + (listH - fs) * 0.5f), cLabel, movelist::TypeName(ms.offType));
+                if (ms.offMismatch) {
+                    lx += uf->CalcTextSizeA(fs, FLT_MAX, 0.f, movelist::TypeName(ms.offType)).x + 12 * k;
+                    SpacedText(dl, uf, 11 * k, ImVec2(lx, y + (listH - 11 * k) * 0.5f), IM_COL32(255, 160, 70, 255), "MEASURED DIFFERS", 1.2f * k);
+                }
+                char l[7][24];
+                snprintf(l[0], 24, "%d", ms.offStartup); snprintf(l[1], 24, "%d", ms.offActive); snprintf(l[2], 24, "%d", ms.offRecovery);
+                l[3][0] = 0;
+                snprintf(l[4], 24, "%+d", ms.offHit); snprintf(l[5], 24, "%+d", ms.offBlock);
+                if (ms.offCancel) snprintf(l[6], 24, "%+d", ms.offCancel); else snprintf(l[6], 24, "N/A");
+                for (int c = 0; c < 7; ++c) {
+                    ImVec2 sz = uf->CalcTextSizeA(fs, FLT_MAX, 0.f, l[c]);
+                    dl->AddText(uf, fs, ImVec2(xNum + colW * (c + 0.5f) - sz.x * 0.5f, y + (listH - fs) * 0.5f), cLabel, l[c]);
+                }
+            } else {
+                dl->AddText(uf, fs, ImVec2(xMove + SpacedWidth(uf, 11 * k, "MOVE LIST", 1.5f * k) + 12 * k, y + (listH - fs) * 0.5f), cDim, "-");
+            }
+            y += listH;
+            if (!pm.gaps.empty()) {
+                dl->AddText(uf, 13 * k, ImVec2(tx + 8 * k, y + 5 * k), cPlayer[p], p == 0 ? "P1" : "P2");
+                SpacedText(dl, uf, 12 * k, ImVec2(xMove, y + 6 * k), cLabel, pm.gapsBlocked ? "GAPS ON BLOCK" : "GAPS ON HIT", 2.f * k);
+                DrawGapChips(dl, uf, k, xMove + 130 * k, y, pm, cLabel);
+                y += gapsH;
+            }
+        }
+        dl->AddLine(ImVec2(xNum - 2 * k, y - 2 * (valH + listH) - gapRows * gapsH - thH), ImVec2(xNum - 2 * k, y), IM_COL32(70, 102, 128, 140), 1.f);
+        y += 4 * k;
+    }
+
+    // ---- raw values
+    for (int p = 0; p < 2; ++p) {
+        const PlayerSample& s = g_game.p[p];
+        const PlayerMeter& pm = g_game.meter[p];
+        char t[96], mv[16];
+        if (s.moveId == -1) snprintf(mv, sizeof(mv), "-"); else snprintf(mv, sizeof(mv), "%X", (unsigned)s.moveId);
+        if (pm.prevClock >= 0.f) snprintf(t, sizeof(t), "STATE %04X   CLOCK %.1f   MOVE ID %s", (unsigned)s.state, pm.prevClock, mv);
+        else snprintf(t, sizeof(t), "STATE %04X   CLOCK -   MOVE ID %s", (unsigned)s.state, mv);
+        const float x = o.x + pad + (W - pad * 2) * 0.5f * p;
+        dl->AddText(uf, 12 * k, ImVec2(x + 8 * k, y + 3 * k), cPlayer[p], p == 0 ? "P1" : "P2");
+        SpacedText(dl, uf, 11.5f * k, ImVec2(x + 34 * k, y + 3.5f * k), cDim, t, 1.2f * k);
+    }
+
+    dl->AddRect(o, ImVec2(o.x + W, o.y + H), cBorder, 0.f, 0, 1.f);
+    dl->AddLine(ImVec2(o.x, o.y + headerH), ImVec2(o.x + W, o.y + headerH), IM_COL32(110, 150, 180, 255), 1.f);
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+static void DrawFrameMeter(float sw, float sh);
+static void DrawMeterPanel(float sw, float sh) {
+    if (g_ui.panelStyle == 1) DrawFrameMeterAdvanced(sw, sh);
+    else if (g_ui.panelStyle == 2) DrawFrameMeter(sw, sh);
+    else DrawFrameMeterGame(sw, sh);
+}
+
 static void DrawFrameMeter(float sw, float sh) {
     const int cells = 80;
     const float cw = 9.f, chh = 16.f, gap = 1.f;
     float width = cells * (cw + gap) + 16;
-    ImGui::SetNextWindowPos(ImVec2((sw - width) * 0.5f, sh * 0.80f), ImGuiCond_FirstUseEver);
+    PanelPlace(ImVec2((sw - width) * 0.5f, sh * 0.80f));
     ImGui::SetNextWindowBgAlpha(0.72f);
     ImGuiWindowFlags fl = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
                           ImGuiWindowFlags_NoNav;
-    if (!g_ui.menuOpen) fl |= ImGuiWindowFlags_NoInputs;
+    if (!PanelMouse()) fl |= ImGuiWindowFlags_NoInputs;
     ImGui::Begin("##framemeter", nullptr, fl);
+    PanelSeen();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     for (int p = 0; p < 2; ++p) {
@@ -364,7 +700,9 @@ static void DrawFrameMeter(float sw, float sh) {
     ImGui::SameLine(0, 4);
     if (ms.valid) {
         ImGui::TextColored(colOf(FState::Startup), "Startup %d", ms.startup - 1); ImGui::SameLine(0, 14);
-        ImGui::TextColored(colOf(FState::Active), "Active %d", ms.active); ImGui::SameLine(0, 14);
+        if (ms.hitOn > 0) ImGui::TextColored(colOf(FState::Active), "Active %d (connected on %d)", ms.active, ms.hitOn);
+        else ImGui::TextColored(colOf(FState::Active), "Active %d", ms.active);
+        ImGui::SameLine(0, 14);
         ImGui::TextColored(colOf(FState::Recovery), "Recovery %d", ms.recovery + 1); ImGui::SameLine(0, 14);
         ImGui::Text("Total %d%s%s%s", ms.total, ms.chained ? " (chained)" : "", ms.fromCache ? "  (whiff/block data)" : "", cur);
     } else if (pm.noHitbox && ms.total > 0) {
@@ -720,7 +1058,9 @@ static void DrawMenu() {
     if (ImGui::CollapsingHeader("Display")) {
         ImGui::Checkbox("Frame meter (F4)", &g_ui.showMeter);
         ImGui::SameLine();
-        ImGui::Checkbox("Classic look", &g_ui.classicMeter);
+        ImGui::SetNextItemWidth(130);
+        ImGui::Combo("Style", &g_ui.panelStyle, "Game\0Advanced\0Classic\0");
+        ImGui::Combo("Panel shows", &g_ui.panelView, "P1\0P2\0P1 + P2\0");
         ImGui::SliderFloat("Panel size", &g_ui.hudScale, 0.7f, 1.6f, "%.2f");
         ImGui::Checkbox("Hit / hurt shapes (F3)", &g_ui.showBoxes);
         ImGui::Indent();
@@ -782,13 +1122,15 @@ static void DrawMenu() {
     ImGui::End();
 }
 
-// ------------------------------------------------------------------ FRAME LAB menu (F2)
+// ------------------------------------------------------------------ FRAME LAB options: rows and values
 // Laid out like the game's practice pause menu, mirrored on the right: white caps items on a thin arc of
 // bullets, a pointer line from the screen edge to the selected one. Pad / keyboard belong to it while open.
 namespace dib { void SetBlock(bool on); }
-bool UiCapturesInput() { return g_ui.gameMenu; }
+// The keyboard stays ours a little longer than the options screen: until the key that closed it (Esc, Enter ...) is up
+// again, so the game does not take the same press as "back" or "select".
+static bool g_kbHold = false;
+bool UiCapturesInput() { return g_ui.gameMenu || g_kbHold; }
 
-static bool g_gmFresh = true;
 struct Repeat { bool prev = false; ULONGLONG next = 0; };
 static bool Fire(bool down, Repeat& r) {
     ULONGLONG now = GetTickCount64();
@@ -800,15 +1142,17 @@ static bool Fire(bool down, Repeat& r) {
 }
 
 enum class GmKind { Toggle, Choice, Slider, Action };
-enum GmId { GmFrameData, GmPanelStyle, GmPanelSize, GmHitboxes, GmHurtboxes, GmHitAlpha, GmHurtAlpha, GmLinger, GmFill, GmBuffer, GmBufWindow, GmScreenshot, GmAdvanced, GmReload, GmClose };
+enum GmId { GmFrameData, GmPanelStyle, GmPanelView, GmPanelSize, GmLayout, GmHitboxes, GmHurtboxes, GmHitAlpha, GmHurtAlpha, GmLinger, GmFill, GmBuffer, GmBufWindow, GmRevNormals, GmScreenshot, GmAdvanced, GmReload };
 struct GmItem { GmId id; const char* label; GmKind kind; };
 static const GmItem kGm[] = {
-    {GmFrameData, "FRAME DATA", GmKind::Toggle},   {GmPanelStyle, "PANEL STYLE", GmKind::Choice}, {GmPanelSize, "PANEL SIZE", GmKind::Slider},
+    {GmFrameData, "FRAME DATA", GmKind::Toggle},   {GmPanelStyle, "PANEL STYLE", GmKind::Choice}, {GmPanelView, "PANEL SHOWS", GmKind::Choice}, {GmPanelSize, "PANEL SIZE", GmKind::Slider},
+    {GmLayout, "MOVE / RESIZE PANEL", GmKind::Action},
     {GmHitboxes, "HITBOXES", GmKind::Toggle},      {GmHurtboxes, "HURTBOXES", GmKind::Toggle},    {GmHitAlpha, "HITBOX OPACITY", GmKind::Slider},
     {GmHurtAlpha, "HURTBOX OPACITY", GmKind::Slider},
     {GmLinger, "HITBOX LINGER", GmKind::Slider},
     {GmFill, "FILLED SHAPES", GmKind::Toggle},     {GmBuffer, "INPUT BUFFER", GmKind::Toggle},    {GmBufWindow, "BUFFER WINDOW", GmKind::Slider},
-    {GmScreenshot, "TAKE SCREENSHOT", GmKind::Action}, {GmAdvanced, "ADVANCED SETTINGS", GmKind::Toggle}, {GmReload, "RELOAD MOD", GmKind::Action}, {GmClose, "CLOSE", GmKind::Action},
+    {GmRevNormals, "DUMMY NORMALS", GmKind::Toggle},
+    {GmScreenshot, "TAKE SCREENSHOT", GmKind::Action}, {GmAdvanced, "ADVANCED SETTINGS", GmKind::Action}, {GmReload, "RELOAD MOD", GmKind::Action},
 };
 static const int kGmN = (int)(sizeof(kGm) / sizeof(kGm[0]));
 
@@ -851,7 +1195,8 @@ static std::string GmValue(GmId id) {
     char b[32];
     switch (id) {
     case GmFrameData: return g_ui.showMeter ? "ON" : "OFF";
-    case GmPanelStyle: return g_ui.classicMeter ? "CLASSIC" : "GAME";
+    case GmPanelStyle: return g_ui.panelStyle == 1 ? "ADVANCED" : g_ui.panelStyle == 2 ? "CLASSIC" : "GAME";
+    case GmPanelView: return g_ui.panelView == 2 ? "P1 + P2" : g_ui.panelView == 1 ? "P2" : "P1";
     case GmPanelSize: snprintf(b, sizeof(b), "%.2f", g_ui.hudScale); return b;
     case GmHitAlpha: snprintf(b, sizeof(b), "%d%%", (int)std::lround(g_ui.hitAlpha * 100)); return b;
     case GmHurtAlpha: snprintf(b, sizeof(b), "%d%%", (int)std::lround(g_ui.hurtAlpha * 100)); return b;
@@ -860,11 +1205,16 @@ static std::string GmValue(GmId id) {
     case GmLinger: snprintf(b, sizeof(b), "%d F", g_ui.strikeLinger); return b;
     case GmFill: return g_ui.fill ? "ON" : "OFF";
     case GmBuffer: return ibuf::g_enabled ? "ON" : "OFF";
+    case GmRevNormals: return revn::g_enabled ? "ON" : "OFF";
     case GmBufWindow: snprintf(b, sizeof(b), "%d F", ibuf::g_window); return b;
-    case GmAdvanced: return g_ui.menuOpen ? "OPEN" : "";
+    case GmAdvanced: return g_ui.menuOpen ? "OPEN" : "CLOSED";
+    case GmLayout: return "EDIT";
+    case GmScreenshot: return "F8";
+    case GmReload: return "CTRL + F5";
     default: return "";
     }
 }
+static void LayoutBegin();
 // dir: -1 / +1 = left / right, 0 = select (A / Enter / click)
 static void GmChange(int i, int dir) {
     GmId id = kGm[i].id;
@@ -877,7 +1227,8 @@ static void GmChange(int i, int dir) {
     }
     switch (id) {
     case GmFrameData: g_ui.showMeter = !g_ui.showMeter; break;
-    case GmPanelStyle: g_ui.classicMeter = !g_ui.classicMeter; break;
+    case GmPanelStyle: g_ui.panelStyle = (g_ui.panelStyle + (dir < 0 ? 2 : 1)) % 3; break;
+    case GmPanelView: g_ui.panelView = (g_ui.panelView + (dir < 0 ? 2 : 1)) % 3; break;
     case GmHitboxes: {
         bool on = !(g_ui.showBoxes && g_ui.showStrike);
         g_ui.showStrike = g_ui.showShapes = on;
@@ -892,201 +1243,333 @@ static void GmChange(int i, int dir) {
     }
     case GmFill: g_ui.fill = !g_ui.fill; break;
     case GmBuffer: ibuf::g_enabled = !ibuf::g_enabled; break;
-    case GmAdvanced: g_ui.menuOpen = !g_ui.menuOpen; break;
+    case GmRevNormals: revn::g_enabled = !revn::g_enabled; break;
+    case GmAdvanced: if (dir == 0) g_ui.menuOpen = !g_ui.menuOpen; break;
     case GmReload: if (dir == 0) g_reloadRequested = true; break;
     case GmScreenshot: if (dir == 0) shot::Request(); break;
-    case GmClose: if (dir == 0) g_ui.gameMenu = false; break;
+    case GmLayout: if (dir == 0) LayoutBegin(); break;
     default: break;
     }
 }
 
-static void PadBox(ImDrawList* dl, ImFont* f, float k, ImVec2 p, const char* t, ImU32 col) {
-    float fs = 22 * k;
-    ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, t);
-    float w = ts.x + 12 * k > 30 * k ? ts.x + 12 * k : 30 * k, h = 30 * k;
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), col, 3 * k, 0, 1.6f * k);
-    dl->AddText(f, fs, ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), col, t);
+// ----------------------------------------------------------------------------- FRAME LAB options screen
+// Opened from the FRAME LAB row of the practice pause menu and laid out like the game's AI OPTIONS screen. Pad, keyboard
+// and mouse: up / down or hover pick a row, left / right, a click or the wheel change its value, A / Enter keeps the
+// changes (on an action row it runs the action), B / Esc puts back what was there when the screen opened, Y sets the
+// defaults. MOVE / RESIZE PANEL switches to the layout editor further down.
+static UiState g_labSaved;
+static bool g_labSavedBuf = false;
+static bool g_labSavedRev = true;
+static int g_labSavedWin = 6;
+static bool g_labFresh = true;
+static void LabCopyOptions(UiState& to, const UiState& from) {   // only what the screen's rows change
+    to.showMeter = from.showMeter; to.panelStyle = from.panelStyle; to.panelView = from.panelView; to.hudScale = from.hudScale;
+    to.showBoxes = from.showBoxes; to.showStrike = from.showStrike; to.showShapes = from.showShapes; to.showHurtPts = from.showHurtPts;
+    to.hitAlpha = from.hitAlpha; to.hurtAlpha = from.hurtAlpha; to.strikeLinger = from.strikeLinger; to.fill = from.fill;
+}
+// ---- the screen's options are kept in IJ2FrameLab_options.ini next to the mod: written when the screen (or the layout
+//      editor) is left with ACCEPT / DONE, read once when the mod starts. The panel's place is ImGui's own layout file.
+static std::string OptionsPath() { return g_cfg.dir + "IJ2FrameLab_options.ini"; }
+static void OptionsSave() {
+    const std::string path = OptionsPath();
+    auto put = [&](const char* key, float v, const char* fmt = "%.0f") { char b[32]; snprintf(b, sizeof(b), fmt, v); WritePrivateProfileStringA("Options", key, b, path.c_str()); };
+    put("FrameData", g_ui.showMeter); put("PanelStyle", (float)g_ui.panelStyle); put("PanelShows", (float)g_ui.panelView); put("PanelSize", g_ui.hudScale, "%.2f");
+    put("Boxes", g_ui.showBoxes); put("Hitboxes", g_ui.showStrike); put("Shapes", g_ui.showShapes); put("Hurtboxes", g_ui.showHurtPts);
+    put("HitboxOpacity", g_ui.hitAlpha, "%.2f"); put("HurtboxOpacity", g_ui.hurtAlpha, "%.2f"); put("HitboxLinger", (float)g_ui.strikeLinger); put("FilledShapes", g_ui.fill);
+    put("InputBuffer", ibuf::g_enabled); put("BufferWindow", (float)ibuf::g_window); put("DummyNormals", revn::g_enabled);
+}
+void UiLoadOptions() {
+    const std::string path = OptionsPath();
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    auto get = [&](const char* key, float def, float lo, float hi) {
+        char b[32] = "";
+        GetPrivateProfileStringA("Options", key, "", b, sizeof(b), path.c_str());
+        if (!b[0]) return def;
+        float v = (float)atof(b);
+        return v < lo ? lo : v > hi ? hi : v;
+    };
+    g_ui.showMeter = get("FrameData", 1, 0, 1) != 0; g_ui.panelStyle = (int)get("PanelStyle", 0, 0, 2); g_ui.panelView = (int)get("PanelShows", 0, 0, 2);
+    g_ui.hudScale = get("PanelSize", 1, 0.7f, 1.6f);
+    g_ui.showBoxes = get("Boxes", 1, 0, 1) != 0; g_ui.showStrike = get("Hitboxes", 1, 0, 1) != 0; g_ui.showShapes = get("Shapes", 1, 0, 1) != 0; g_ui.showHurtPts = get("Hurtboxes", 1, 0, 1) != 0;
+    g_ui.hitAlpha = get("HitboxOpacity", 1, 0.1f, 4); g_ui.hurtAlpha = get("HurtboxOpacity", 1, 0.1f, 4); g_ui.strikeLinger = (int)get("HitboxLinger", 8, 0, 30); g_ui.fill = get("FilledShapes", 1, 0, 1) != 0;
+    ibuf::g_enabled = get("InputBuffer", 0, 0, 1) != 0; ibuf::g_window = (int)get("BufferWindow", 6, 1, 15); revn::g_enabled = get("DummyNormals", 1, 0, 1) != 0;
+    Log("options: loaded (panel style %d, shows %d, size %.2f, frame data %d, hitboxes %d, buffer %d/%d, dummy normals %d)", g_ui.panelStyle, g_ui.panelView, g_ui.hudScale,
+        (int)g_ui.showMeter, (int)(g_ui.showBoxes && g_ui.showStrike), (int)ibuf::g_enabled, ibuf::g_window, (int)revn::g_enabled);
 }
 
-static void DrawGameMenu(float sw, float sh) {
-    // ---- input (pad 1 as the game would have seen it, plus keyboard when the game has focus)
+static void LabOpen() {
+    g_labSaved = g_ui;
+    g_labSavedBuf = ibuf::g_enabled; g_labSavedWin = ibuf::g_window; g_labSavedRev = revn::g_enabled;
+    g_ui.labScreen = true; g_ui.gameMenu = true; g_ui.labSel = 0;
+    g_labFresh = true;
+    g_pl.edit = false;
+}
+static void LabClose(bool keep) {
+    if (!keep) { LabCopyOptions(g_ui, g_labSaved); ibuf::g_enabled = g_labSavedBuf; ibuf::g_window = g_labSavedWin; revn::g_enabled = g_labSavedRev; }
+    else OptionsSave();
+    g_ui.gameMenu = false; g_ui.labScreen = false;
+    g_pl.edit = false;
+    Log("pausemenu: options screen closed (%s): frame data %d, panel shows %d, size %.2f, hitboxes %d, buffer %d/%d", keep ? "accepted" : "cancelled",
+        (int)g_ui.showMeter, g_ui.panelView, g_ui.hudScale, (int)(g_ui.showBoxes && g_ui.showStrike), (int)ibuf::g_enabled, ibuf::g_window);
+}
+static void LabDefaults() {
+    LabCopyOptions(g_ui, UiState());
+    ibuf::g_enabled = false; ibuf::g_window = 6;
+    revn::g_enabled = true;
+}
+void UiToggleLabScreen() { if (g_ui.labScreen) LabClose(false); else LabOpen(); }
+
+static void LayoutBegin() {
+    g_pl.edit = true; g_pl.savedValid = false; g_pl.drag = 0; g_pl.fresh = true;
+    Log("layout: editing the %s panel", g_ui.panelStyle == 1 ? "advanced" : g_ui.panelStyle == 2 ? "classic" : "game");
+}
+static void LayoutEnd(bool keep) {
+    if (!keep && g_pl.savedValid) { g_pl.newPos = g_pl.savedPos; g_pl.setPos = true; g_ui.hudScale = g_pl.savedScale; }
+    if (keep) {   // a size set here stays, also when the options screen is cancelled afterwards
+        g_labSaved.hudScale = g_ui.hudScale;
+        char b[16]; snprintf(b, sizeof(b), "%.2f", g_ui.hudScale);
+        WritePrivateProfileStringA("Options", "PanelSize", b, OptionsPath().c_str());
+    }
+    g_pl.edit = false; g_pl.drag = 0;
+    g_labFresh = true;
+    Log("layout: %s, panel at %.0f,%.0f size %.0f%%", keep ? "kept" : "cancelled", keep ? g_pl.pos.x : g_pl.savedPos.x, keep ? g_pl.pos.y : g_pl.savedPos.y, g_ui.hudScale * 100);
+}
+
+// Returns the prompt's clickable rectangle in r0 / r1.
+static void PadPrompt(ImDrawList* dl, ImFont* f, float k, ImVec2& p, const char* glyph, ImU32 gc, const char* text, ImVec2* r0 = nullptr, ImVec2* r1 = nullptr) {
+    const float r = 10.5f * k, fs = 20 * k;
+    if (r0) *r0 = ImVec2(p.x - 4 * k, p.y - 6 * k);
+    dl->AddCircle(ImVec2(p.x + r, p.y + fs * 0.5f), r, gc, 24, 1.5f * k);
+    ImVec2 gs = f->CalcTextSizeA(13 * k, FLT_MAX, 0, glyph);
+    dl->AddText(f, 13 * k, ImVec2(p.x + r - gs.x * 0.5f, p.y + fs * 0.5f - gs.y * 0.5f), gc, glyph);
+    dl->AddText(f, fs, ImVec2(p.x + 2 * r + 9 * k, p.y), IM_COL32(232, 236, 240, 255), text);
+    p.x += 2 * r + 9 * k + f->CalcTextSizeA(fs, FLT_MAX, 0, text).x + 20 * k;
+    if (r1) *r1 = ImVec2(p.x - 14 * k, p.y + fs + 6 * k);
+}
+static float PromptWidth(ImFont* f, float k, const char* text) { return 21 * k + 9 * k + f->CalcTextSizeA(20 * k, FLT_MAX, 0, text).x + 20 * k; }
+static bool In(ImVec2 p, ImVec2 a, ImVec2 b) { return p.x >= a.x && p.x < b.x && p.y >= a.y && p.y < b.y; }
+
+struct LabInput {
+    bool up, dn, lf, rt, ok, back, def, smaller, bigger;
+    bool mouse;          // the mouse is ours (not over the advanced window)
+    ImVec2 mp;
+    bool click, down, moved;
+    float wheel;
+};
+// Pad 1 as the game would have seen it (the game itself gets a neutral pad while the screen is open), the keyboard, and
+// the mouse. An invisible window over the whole screen keeps clicks away from the pause menu underneath.
+static LabInput LabReadInput(float sw, float sh) {
+    LabInput in{};
+    uint16_t pb = 0; int16_t lx = 0, ly = 0;
+    ibuf::RealPad(pb, lx, ly);
     HWND fg = GetForegroundWindow();
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    bool focused = pid == GetCurrentProcessId();
-    uint16_t pb = 0; int16_t lx = 0, ly = 0;
-    ibuf::RealPad(pb, lx, ly);
+    const bool focused = pid == GetCurrentProcessId();
     auto key = [&](int vk) { return focused && (GetAsyncKeyState(vk) & 0x8000) != 0; };
-    bool up = (pb & 0x0001) || ly > 16000 || key(VK_UP), dn = (pb & 0x0002) || ly < -16000 || key(VK_DOWN);
-    bool lf = (pb & 0x0004) || lx < -16000 || key(VK_LEFT), rt = (pb & 0x0008) || lx > 16000 || key(VK_RIGHT);
-    bool ok = (pb & 0x1000) || key(VK_RETURN) || key(VK_SPACE), back = (pb & 0x2000) || key(VK_BACK) || key(VK_ESCAPE);
-    static Repeat rUp, rDn, rLf, rRt, rOk, rBack;
-    bool& fresh = g_gmFresh;    // ignore buttons already held when the menu opened
-    if (fresh) { rUp.prev = up; rDn.prev = dn; rLf.prev = lf; rRt.prev = rt; rOk.prev = ok; rBack.prev = back; fresh = false; }
-    int& sel = g_ui.gmSel;
-    if (Fire(up, rUp)) sel = (sel + kGmN - 1) % kGmN;
-    if (Fire(dn, rDn)) sel = (sel + 1) % kGmN;
-    bool okF = Fire(ok, rOk), lfF = Fire(lf, rLf), rtF = Fire(rt, rRt), backF = rBack.prev != back && back;
-    rBack.prev = back;
-    if (lfF && kGm[sel].kind != GmKind::Action) GmChange(sel, -1);
-    if (rtF && kGm[sel].kind != GmKind::Action) GmChange(sel, +1);
-    if (okF) GmChange(sel, 0);
-    if (backF) g_ui.gameMenu = false;
-    if (!g_ui.gameMenu) return;
+    in.up = (pb & 0x0001) || ly > 16000 || key(VK_UP); in.dn = (pb & 0x0002) || ly < -16000 || key(VK_DOWN);
+    in.lf = (pb & 0x0004) || lx < -16000 || key(VK_LEFT); in.rt = (pb & 0x0008) || lx > 16000 || key(VK_RIGHT);
+    in.ok = (pb & 0x1000) || key(VK_RETURN); in.back = (pb & 0x2000) || key(VK_ESCAPE); in.def = (pb & 0x8000) != 0 || key('Y');
+    in.smaller = (pb & 0x0100) || key(VK_OEM_MINUS) || key(VK_SUBTRACT); in.bigger = (pb & 0x0200) || key(VK_OEM_PLUS) || key(VK_ADD);
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(sw, sh));
+    ImGui::Begin("##labblock", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+    in.mouse = ImGui::IsWindowHovered();
+    ImGui::End();
+    ImGuiIO& io = ImGui::GetIO();
+    in.mp = io.MousePos;
+    in.click = in.mouse && io.MouseClicked[0];
+    if (io.MouseClicked[0] && g_cfg.verboseLog) Log("lab: click at %.0f,%.0f%s (active id %s)", io.MousePos.x, io.MousePos.y, in.mouse ? "" : " - not ours, another window is under the mouse", ImGui::IsAnyItemActive() ? "set" : "none");
+    in.down = io.MouseDown[0];
+    in.moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+    in.wheel = in.mouse ? io.MouseWheel : 0.f;
+    return in;
+}
 
-    // ---- layout (1440p reference)
-    float k = sh / 1440.f;
-    ImFont* mf = g_menuFont ? g_menuFont : ImGui::GetFont();
-    ImFont* uf = g_uiFont ? g_uiFont : ImGui::GetFont();
-    const float rowH = 62 * k, fs = 40 * k, R = 520 * k;
-    float y0 = sh * 0.5f - (kGmN - 1) * rowH * 0.5f + 40 * k;
-    float edge = sw - 150 * k;   // bullet x of the middle item
-    auto bulletAt = [&](int i) {
-        float dy = (i - (kGmN - 1) * 0.5f) * rowH;
-        return ImVec2(edge + dy * dy / (2 * R), y0 + i * rowH);
+// ---- MOVE / RESIZE PANEL: the panel of the style that is showing, with a frame and a corner handle. Drag it to move,
+// drag the corner (or the wheel) to resize; pad / keyboard: directions move, LB / RB or - / + resize.
+static void DrawLayoutEditor(float sw, float sh, const LabInput& in) {
+    const float k = sh / 720.f;
+    ImFont* f = g_menuFont ? g_menuFont : ImGui::GetFont();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    static Repeat rUp, rDn, rLf, rRt, rSm, rBg;
+    static bool pOk = false, pBack = false, pDef = false;
+    if (g_pl.fresh) { rUp.prev = in.up; rDn.prev = in.dn; rLf.prev = in.lf; rRt.prev = in.rt; rSm.prev = in.smaller; rBg.prev = in.bigger; pOk = in.ok; pBack = in.back; pDef = in.def; g_pl.fresh = false; }
+    if (g_pl.have && !g_pl.savedValid) { g_pl.savedPos = g_pl.pos; g_pl.savedScale = g_ui.hudScale; g_pl.savedValid = true; }
+    const bool okF = in.ok && !pOk, backF = in.back && !pBack, defF = in.def && !pDef;
+    pOk = in.ok; pBack = in.back; pDef = in.def;
+
+    const GmRange sr = GmRangeOf(GmPanelSize);
+    auto setScale = [&](float v) { g_ui.hudScale = v < sr.lo ? sr.lo : v > sr.hi ? sr.hi : std::round(v * 100.f) / 100.f; };
+    auto moveTo = [&](ImVec2 q) {
+        const float mx = sw - g_pl.size.x, my = sh - g_pl.size.y;
+        q.x = q.x > mx ? mx : q.x; q.y = q.y > my ? my : q.y;
+        q.x = q.x < 0 ? 0 : q.x; q.y = q.y < 0 ? 0 : q.y;
+        g_pl.newPos = ImVec2(std::floor(q.x), std::floor(q.y)); g_pl.setPos = true;
     };
 
+    // prompts along the bottom (also clickable)
+    const char* line = "DRAG THE PANEL TO MOVE IT  -  DRAG ITS CORNER TO RESIZE  -  D-PAD / ARROWS MOVE  -  LB RB / - + RESIZE";
+    const float fsL = 16 * k;
+    ImVec2 lsz = f->CalcTextSizeA(fsL, FLT_MAX, 0, line);
+    // the help bar sits along the bottom, or along the top while the panel is down there
+    const float barH = 78 * k;
+    static bool barTop = false;
+    if (g_pl.have && !g_pl.drag) {
+        const float bottom = g_pl.pos.y + g_pl.size.y;
+        if (!barTop && bottom > sh - barH - 8 * k) barTop = true;
+        else if (barTop && g_pl.pos.y < barH + 8 * k && bottom <= sh - barH - 8 * k) barTop = false;
+        else if (barTop && bottom < sh * 0.5f) barTop = false;
+    }
+    const float barY = barTop ? 0 : sh - barH;
+    dl->AddRectFilled(ImVec2(0, barY), ImVec2(sw, barY + barH), IM_COL32(9, 15, 21, 226));
+    dl->AddLine(ImVec2(0, barTop ? barH : barY), ImVec2(sw, barTop ? barH : barY), IM_COL32(34, 58, 78, 255), 1.f);
+    dl->AddText(f, fsL, ImVec2((sw - lsz.x) * 0.5f, barY + 10 * k), IM_COL32(170, 182, 194, 255), line);
+    ImVec2 a0, a1, b0, b1, y0r, y1r;
+    {
+        float w = PromptWidth(f, k, "DONE") + PromptWidth(f, k, "CANCEL") + PromptWidth(f, k, "DEFAULT") - 20 * k;
+        ImVec2 p((sw - w) * 0.5f, barY + 42 * k);
+        PadPrompt(dl, f, k, p, "A", IM_COL32(110, 214, 200, 255), "DONE", &a0, &a1);
+        PadPrompt(dl, f, k, p, "B", IM_COL32(226, 84, 84, 255), "CANCEL", &b0, &b1);
+        PadPrompt(dl, f, k, p, "Y", IM_COL32(232, 196, 70, 255), "DEFAULT", &y0r, &y1r);
+    }
+    const bool clickA = in.click && In(in.mp, a0, a1), clickB = in.click && In(in.mp, b0, b1), clickY = in.click && In(in.mp, y0r, y1r);
+    if (okF || clickA) { LayoutEnd(true); return; }
+    if (backF || clickB) { LayoutEnd(false); return; }
+    if (defF || clickY) { g_pl.reset = true; g_ui.hudScale = 1.f; g_pl.drag = 0; }
+
+    if (!g_pl.have) return;   // the panel has not been drawn yet
+    const ImVec2 p0 = g_pl.pos, p1(g_pl.pos.x + g_pl.size.x, g_pl.pos.y + g_pl.size.y);
+    const float grip = 26 * k;
+    const ImVec2 g0(p1.x - grip, p1.y - grip);
+    const bool overGrip = in.mouse && In(in.mp, ImVec2(g0.x - 6 * k, g0.y - 6 * k), ImVec2(p1.x + 10 * k, p1.y + 10 * k));
+    const bool overPanel = in.mouse && In(in.mp, p0, p1);
+    if (in.click && !clickA && !clickB && !clickY) {
+        if (overGrip) { g_pl.drag = 2; g_pl.startScale = g_ui.hudScale; g_pl.startW = g_pl.size.x > 1 ? g_pl.size.x : 1; g_pl.startX = in.mp.x; }
+        else if (overPanel) { g_pl.drag = 1; g_pl.grab = ImVec2(in.mp.x - p0.x, in.mp.y - p0.y); }
+    }
+    if (!in.down) g_pl.drag = 0;
+    if (g_pl.drag == 1) moveTo(ImVec2(in.mp.x - g_pl.grab.x, in.mp.y - g_pl.grab.y));
+    else if (g_pl.drag == 2) setScale(g_pl.startScale * (g_pl.startW + (in.mp.x - g_pl.startX)) / g_pl.startW);
+    if (in.wheel != 0 && (overPanel || overGrip)) setScale(g_ui.hudScale + (in.wheel > 0 ? sr.step : -sr.step));
+    const float step = 12 * k;
+    ImVec2 q = p0;
+    bool nudged = false;
+    if (Fire(in.up, rUp)) { q.y -= step; nudged = true; }
+    if (Fire(in.dn, rDn)) { q.y += step; nudged = true; }
+    if (Fire(in.lf, rLf)) { q.x -= step; nudged = true; }
+    if (Fire(in.rt, rRt)) { q.x += step; nudged = true; }
+    if (nudged) moveTo(q);
+    if (Fire(in.smaller, rSm)) setScale(g_ui.hudScale - sr.step);
+    if (Fire(in.bigger, rBg)) setScale(g_ui.hudScale + sr.step);
+
+    // frame, corner handle, size read-out
+    const ImU32 cFrame = (g_pl.drag || overPanel || overGrip) ? IM_COL32(110, 226, 250, 255) : IM_COL32(72, 190, 230, 210);
+    dl->AddRect(ImVec2(p0.x - 2, p0.y - 2), ImVec2(p1.x + 2, p1.y + 2), cFrame, 0.f, 0, 2.f * k);
+    dl->AddTriangleFilled(ImVec2(p1.x + 2, g0.y), ImVec2(p1.x + 2, p1.y + 2), ImVec2(g0.x, p1.y + 2), (g_pl.drag == 2 || overGrip) ? IM_COL32(150, 236, 255, 255) : cFrame);
+    char b[48];
+    snprintf(b, sizeof(b), "PANEL SIZE %d%%", (int)std::lround(g_ui.hudScale * 100));
+    ImVec2 bs = f->CalcTextSizeA(16 * k, FLT_MAX, 0, b);
+    float ty = p0.y - bs.y - 8 * k;
+    if (ty < 2) ty = p1.y + 8 * k;
+    dl->AddRectFilled(ImVec2(p0.x - 2, ty - 3 * k), ImVec2(p0.x + bs.x + 14 * k, ty + bs.y + 3 * k), IM_COL32(9, 15, 21, 226));
+    dl->AddText(f, 16 * k, ImVec2(p0.x + 6 * k, ty), IM_COL32(206, 226, 240, 255), b);
+}
+
+static void DrawLabScreen(float sw, float sh) {
+    const LabInput in = LabReadInput(sw, sh);
+    if (g_pl.edit) { DrawLayoutEditor(sw, sh, in); return; }
+    const int n = kGmN;
+
+    // ---- layout, measured from the game's AI OPTIONS screen at 1280 x 720
+    const float k = sh / 720.f;
+    ImFont* f = g_menuFont ? g_menuFont : ImGui::GetFont();
+    const float W = 702 * k, titleH = 36 * k, rowH = 32.8f * k, padTop = 12 * k, padBot = 10 * k;
+    const float H = titleH + padTop + n * rowH + padBot;
+    const float x0 = (sw - W) * 0.5f, y0 = (sh - H) * 0.5f - 18 * k;
+    const float rowsY = y0 + titleH + padTop;
+    const float labelRight = x0 + W * 0.455f, valueMid = x0 + W * 0.736f, fs = 18 * k;
+    const float axL = x0 + W * 0.495f, axR = x0 + W * 0.982f;
+
+    // ---- input
+    static Repeat rUp, rDn, rLf, rRt;
+    static bool pOk = false, pBack = false, pDef = false;
+    if (g_labFresh) { rUp.prev = in.up; rDn.prev = in.dn; rLf.prev = in.lf; rRt.prev = in.rt; pOk = in.ok; pBack = in.back; pDef = in.def; g_labFresh = false; }   // ignore what was held when it opened
+    int& sel = g_ui.labSel;
+    if (sel < 0 || sel >= n) sel = 0;
+    if (Fire(in.up, rUp)) sel = (sel + n - 1) % n;
+    if (Fire(in.dn, rDn)) sel = (sel + 1) % n;
+    int hover = -1;
+    if (in.mouse && in.mp.x >= x0 && in.mp.x < x0 + W && in.mp.y >= rowsY) {
+        const int r = (int)((in.mp.y - rowsY) / rowH);
+        if (r >= 0 && r < n) hover = r;
+    }
+    if (hover >= 0 && in.moved) sel = hover;
+    const bool action = kGm[sel].kind == GmKind::Action;
+    if (!action && Fire(in.lf, rLf)) GmChange(sel, -1);
+    if (!action && Fire(in.rt, rRt)) GmChange(sel, +1);
+    if (action) { rLf.prev = in.lf; rRt.prev = in.rt; }
+    const bool okF = in.ok && !pOk, backF = in.back && !pBack, defF = in.def && !pDef;
+    pOk = in.ok; pBack = in.back; pDef = in.def;
+    if (hover >= 0 && in.click) {
+        sel = hover;
+        if (kGm[hover].kind == GmKind::Action) GmChange(hover, 0);
+        else GmChange(hover, in.mp.x >= labelRight && in.mp.x < (axL + valueMid) * 0.5f ? -1 : +1);   // left end of the value: one step back
+        if (g_pl.edit || !g_ui.labScreen) return;
+    } else if (hover >= 0 && in.wheel != 0 && kGm[hover].kind != GmKind::Action) {
+        GmChange(hover, in.wheel > 0 ? +1 : -1);
+    }
+    if (defF) LabDefaults();
+    if (okF && action) { GmChange(sel, 0); if (g_pl.edit) return; }
+    else if (okF) { LabClose(true); return; }
+    if (backF) { LabClose(false); return; }
+
     ImDrawList* dl = ImGui::GetForegroundDrawList();
-    // legibility when the game is not paused: darken the right side
-    dl->AddRectFilledMultiColor(ImVec2(sw - 1350 * k, 0), ImVec2(sw, sh), IM_COL32(0, 0, 0, 0), IM_COL32(4, 8, 14, 200),
-                                IM_COL32(4, 8, 14, 200), IM_COL32(0, 0, 0, 0));
-
-    // title
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + W, y0 + H), IM_COL32(9, 15, 21, 236));
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + W, y0 + titleH), IM_COL32(24, 44, 60, 255));
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + W, y0 + H), IM_COL32(34, 58, 78, 255), 0.f, 0, 1.f);
     const char* title = "FRAME LAB";
-    float tfs = 52 * k;
-    ImVec2 tsz = mf->CalcTextSizeA(tfs, FLT_MAX, 0, title);
-    float titleY = y0 - 150 * k;
-    dl->AddText(mf, tfs, ImVec2(edge - 40 * k - tsz.x, titleY), IM_COL32(240, 244, 248, 255), title);
-    const char* sub = "PRACTICE TOOLS  v" IJ2FL_VERSION;
-    float subW = SpacedWidth(uf, 15 * k, sub, 4.f * k);
-    SpacedText(dl, uf, 15 * k, ImVec2(edge - 40 * k - subW, titleY + tsz.y + 2 * k), IM_COL32(64, 200, 236, 255), sub, 4.f * k);
+    ImVec2 ts = f->CalcTextSizeA(26 * k, FLT_MAX, 0, title);
+    dl->AddText(f, 26 * k, ImVec2(x0 + (W - ts.x) * 0.5f, y0 + (titleH - ts.y) * 0.5f), IM_COL32(206, 214, 222, 255), title);
 
-    // arc through the bullets (extends half a row past the ends, like the game's)
-    {
-        ImVec2 pts[64];
-        int n = 0;
-        for (float t = -0.8f; t <= kGmN - 1 + 0.81f && n < 64; t += (kGmN + 1.6f) / 48.f) {
-            float dy = (t - (kGmN - 1) * 0.5f) * rowH;
-            pts[n++] = ImVec2(edge + dy * dy / (2 * R), y0 + t * rowH);
+    for (int i = 0; i < n; ++i) {
+        const GmItem& it = kGm[i];
+        const float ry = rowsY + i * rowH;
+        const bool s = i == sel;
+        if (s) {   // highlight bar fading out towards both ends, with the change arrows
+            const ImU32 c0 = IM_COL32(120, 140, 160, 0), c1 = IM_COL32(120, 140, 160, 70);
+            dl->AddRectFilledMultiColor(ImVec2(x0, ry), ImVec2(x0 + W * 0.5f, ry + rowH), c0, c1, c1, c0);
+            dl->AddRectFilledMultiColor(ImVec2(x0 + W * 0.5f, ry), ImVec2(x0 + W, ry + rowH), c1, c0, c0, c1);
+            if (it.kind != GmKind::Action) {
+                const float ay = ry + rowH * 0.5f, a = 6 * k;
+                dl->AddTriangleFilled(ImVec2(axL - a, ay), ImVec2(axL, ay - a), ImVec2(axL, ay + a), IM_COL32(70, 84, 98, 255));
+                dl->AddTriangleFilled(ImVec2(axR + a, ay), ImVec2(axR, ay - a), ImVec2(axR, ay + a), IM_COL32(150, 162, 174, 255));
+            }
         }
-        dl->AddPolyline(pts, n, IM_COL32(150, 190, 220, 120), 0, 1.6f * k);
+        char label[64];
+        snprintf(label, sizeof(label), "%s:", it.label);
+        ImVec2 ls = f->CalcTextSizeA(fs, FLT_MAX, 0, label);
+        dl->AddText(f, fs, ImVec2(labelRight - ls.x, ry + (rowH - ls.y) * 0.5f), s ? IM_COL32(240, 244, 248, 255) : IM_COL32(150, 158, 166, 255), label);
+        std::string v = GmValue(it.id);
+        if (it.id == GmPanelSize) { char b[16]; snprintf(b, sizeof(b), "%d%%", (int)std::lround(g_ui.hudScale * 100)); v = b; }
+        ImVec2 vs = f->CalcTextSizeA(fs, FLT_MAX, 0, v.c_str());
+        dl->AddText(f, fs, ImVec2(valueMid - vs.x * 0.5f, ry + (rowH - vs.y) * 0.5f), s ? IM_COL32(126, 190, 240, 255) : IM_COL32(84, 142, 196, 255), v.c_str());
     }
-
-    // mouse: an invisible window over the menu so clicks don't reach the game
-    float left = sw - 1250 * k;
-    ImGui::SetNextWindowPos(ImVec2(left, y0 - rowH));
-    ImGui::SetNextWindowSize(ImVec2(sw - left, rowH * (kGmN + 1)));
-    ImGui::Begin("##framelabmenu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
-                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus);
-    for (int i = 0; i < kGmN; ++i) {
-        ImVec2 b = bulletAt(i);
-        bool s = i == sel;
-        ImU32 tc = s ? IM_COL32(255, 255, 255, 255) : IM_COL32(196, 208, 222, 165);
-        const char* lab = kGm[i].label;
-        ImVec2 ls = mf->CalcTextSizeA(fs, FLT_MAX, 0, lab);
-        float tx = b.x - 34 * k - ls.x, ty = b.y - ls.y * 0.5f;
-        if (s) {
-            // pointer line from the screen edge, glow on the bullet
-            dl->AddLine(ImVec2(sw, b.y), ImVec2(b.x + 9 * k, b.y), IM_COL32(170, 214, 244, 220), 2.f * k);
-            dl->AddCircleFilled(b, 16 * k, IM_COL32(64, 200, 236, 40), 24);
-            dl->AddCircleFilled(b, 8 * k, IM_COL32(255, 255, 255, 255), 20);
-            // soft highlight band behind the label
-            dl->AddRectFilledMultiColor(ImVec2(tx - 260 * k, b.y - rowH * 0.42f), ImVec2(b.x - 14 * k, b.y + rowH * 0.42f),
-                                        IM_COL32(64, 200, 236, 0), IM_COL32(64, 200, 236, 46), IM_COL32(64, 200, 236, 46), IM_COL32(64, 200, 236, 0));
-        } else {
-            dl->AddCircleFilled(b, 6 * k, IM_COL32(10, 16, 24, 230), 16);
-            dl->AddCircle(b, 6 * k, IM_COL32(170, 200, 226, 190), 16, 1.6f * k);
-        }
-        dl->AddText(mf, fs, ImVec2(tx, ty), tc, lab);
-        // value, left of the label
-        std::string v = GmValue(kGm[i].id);
-        float vfs = 30 * k;
-        float vx = tx;
-        bool slider = kGm[i].kind == GmKind::Slider;
-        ImVec2 barA, barB;
-        if (!v.empty()) {
-            ImVec2 vs = mf->CalcTextSizeA(vfs, FLT_MAX, 0, v.c_str());
-            float vw = slider ? mf->CalcTextSizeA(vfs, FLT_MAX, 0, "100%").x : vs.x;   // fixed slot so the bar does not jump
-            vx = tx - 34 * k - vw;
-            ImU32 vc = (v == "OFF") ? IM_COL32(150, 162, 176, s ? 230 : 140) : IM_COL32(64, 200, 236, s ? 255 : 170);
-            dl->AddText(mf, vfs, ImVec2(vx + vw - vs.x, b.y - vs.y * 0.5f), vc, v.c_str());
-            if (slider) {
-                // bar: track, cyan fill, white knob, tick per step for short ranges
-                GmRange r = GmRangeOf(kGm[i].id);
-                float frac = (GmGet(kGm[i].id) - r.lo) / (r.hi - r.lo);
-                float bw = 220 * k, bh = 6 * k;
-                barA = ImVec2(vx - 26 * k - bw, b.y - bh * 0.5f);
-                barB = ImVec2(vx - 26 * k, b.y + bh * 0.5f);
-                dl->AddRectFilled(barA, barB, IM_COL32(40, 56, 72, s ? 230 : 150));
-                dl->AddRectFilled(barA, ImVec2(barA.x + bw * frac, barB.y), IM_COL32(64, 200, 236, s ? 255 : 150));
-                int steps = (int)std::lround((r.hi - r.lo) / r.step);
-                if (steps <= 30)
-                    for (int t = 0; t <= steps; t += (steps > 15 ? 5 : 1)) {
-                        float x = barA.x + bw * t / steps;
-                        dl->AddLine(ImVec2(x, barB.y + 3 * k), ImVec2(x, barB.y + 7 * k), IM_COL32(150, 180, 205, s ? 160 : 80), 1.f * k);
-                    }
-                if (kGm[i].id == GmHitAlpha || kGm[i].id == GmHurtAlpha) {   // notch at the default (100%)
-                    float x = barA.x + bw * (1.f - r.lo) / (r.hi - r.lo);
-                    dl->AddLine(ImVec2(x, barA.y - 6 * k), ImVec2(x, barB.y + 6 * k), IM_COL32(230, 236, 242, s ? 220 : 120), 2.f * k);
-                }
-                dl->AddCircleFilled(ImVec2(barA.x + bw * frac, b.y), (s ? 9 : 6) * k, s ? IM_COL32(255, 255, 255, 255) : IM_COL32(190, 210, 228, 170), 20);
-                vx = barA.x;
-            }
-            if (s && kGm[i].kind != GmKind::Action) {   // < > hints around the value / slider
-                float ax = vx - 22 * k, bx = tx - 26 * k, ah = 8 * k;
-                dl->AddTriangleFilled(ImVec2(ax, b.y), ImVec2(ax + ah, b.y - ah), ImVec2(ax + ah, b.y + ah), vc);
-                dl->AddTriangleFilled(ImVec2(bx + ah, b.y), ImVec2(bx, b.y - ah), ImVec2(bx, b.y + ah), vc);
-                vx = ax;
-            }
-        }
-        ImGui::SetCursorScreenPos(ImVec2(vx - 10 * k, b.y - rowH * 0.5f));
-        ImGui::PushID(i);
-        if (slider) {
-            // the bar can be clicked / dragged; the rest of the row behaves like any item
-            float pad = 12 * k;
-            ImGui::SetCursorScreenPos(ImVec2(barA.x - pad, b.y - rowH * 0.5f));
-            ImGui::InvisibleButton("bar", ImVec2(barB.x - barA.x + pad * 2, rowH));
-            if (ImGui::IsItemActive()) {
-                sel = i;
-                GmRange r = GmRangeOf(kGm[i].id);
-                float f = (ImGui::GetIO().MousePos.x - barA.x) / (barB.x - barA.x);
-                f = f < 0 ? 0 : f > 1 ? 1 : f;
-                GmSet(kGm[i].id, r.lo + f * (r.hi - r.lo));
-            }
-            if (ImGui::IsItemHovered() && (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0)) sel = i;
-            ImGui::SetCursorScreenPos(ImVec2(barB.x + pad, b.y - rowH * 0.5f));
-            if (ImGui::InvisibleButton("it", ImVec2(b.x + 14 * k - (barB.x + pad), rowH))) { sel = i; GmChange(i, 0); }
-        } else if (ImGui::InvisibleButton("it", ImVec2(b.x + 14 * k - (vx - 10 * k), rowH))) { sel = i; GmChange(i, 0); }
-        if (ImGui::IsItemHovered() && (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0)) sel = i;
-        ImGui::PopID();
-    }
-    ImGui::End();
-
-    // footer: button hints, like the game's
+    // ---- button prompts under the panel (clickable)
     {
-        float y = sh - 92 * k, x = sw - 80 * k;
-        ImU32 c = IM_COL32(230, 236, 242, 230);
-        struct Hint { const char* box; const char* text; } hints[] = {{"B", "BACK"}, {"A", "SELECT"}, {"F2", "CLOSE"}, {"F8", "SCREENSHOT"}};
-        for (auto& h : hints) {
-            ImVec2 ts = uf->CalcTextSizeA(24 * k, FLT_MAX, 0, h.text);
-            x -= ts.x;
-            dl->AddText(uf, 24 * k, ImVec2(x, y + 3 * k), c, h.text);
-            ImVec2 bs = uf->CalcTextSizeA(22 * k, FLT_MAX, 0, h.box);
-            float bw = bs.x + 12 * k > 30 * k ? bs.x + 12 * k : 30 * k;
-            x -= bw + 10 * k;
-            PadBox(dl, uf, k, ImVec2(x, y), h.box, c);
-            x -= 36 * k;
+        const char* aText = action ? "SELECT" : "ACCEPT";
+        float w = PromptWidth(f, k, aText) + PromptWidth(f, k, "CANCEL") + PromptWidth(f, k, "DEFAULT") - 20 * k;
+        ImVec2 p((sw - w) * 0.5f, y0 + H + 16 * k);
+        ImVec2 a0, a1, b0, b1, d0, d1;
+        PadPrompt(dl, f, k, p, "A", IM_COL32(110, 214, 200, 255), aText, &a0, &a1);
+        PadPrompt(dl, f, k, p, "B", IM_COL32(226, 84, 84, 255), "CANCEL", &b0, &b1);
+        PadPrompt(dl, f, k, p, "Y", IM_COL32(232, 196, 70, 255), "DEFAULT", &d0, &d1);
+        if (in.click && hover < 0) {
+            if (In(in.mp, a0, a1)) { if (action) GmChange(sel, 0); else LabClose(true); }
+            else if (In(in.mp, b0, b1)) LabClose(false);
+            else if (In(in.mp, d0, d1)) LabDefaults();
         }
-        // d-pad hint
-        const char* ch = "CHANGE";
-        ImVec2 ts = uf->CalcTextSizeA(24 * k, FLT_MAX, 0, ch);
-        x -= ts.x;
-        dl->AddText(uf, 24 * k, ImVec2(x, y + 3 * k), c, ch);
-        float cy = y + 15 * k, ah = 8 * k;
-        x -= 16 * k;
-        dl->AddTriangleFilled(ImVec2(x, cy), ImVec2(x - ah, cy - ah), ImVec2(x - ah, cy + ah), c);
-        x -= 14 * k;
-        dl->AddTriangleFilled(ImVec2(x - ah, cy), ImVec2(x, cy - ah), ImVec2(x, cy + ah), c);
     }
 }
 
@@ -1118,9 +1601,14 @@ void UiDraw(float sw, float sh) {
             if (haveIJ2 && snap.gameMode != lastMode) { lastMode = snap.gameMode; Log("ui: game mode '%s'", lastMode.c_str()); }
         }
         ibuf::SetAllowed(practice);
+        // test scripts may also drive menus (character select between practice sessions): no fight is running
+        // there. Any fight outside practice mode stays locked.
+        ibuf::SetBotMenus(haveIJ2 && snap.gameMode.empty() && !(snap.p[0].valid && snap.p[1].valid));
         g_game.locked = haveIJ2 && !practice && !g_cfg.demo;
         if (g_game.locked) g_game.lockReason = "Overlay off: practice mode only (" + (snap.gameMode.empty() ? std::string("menus") : snap.gameMode) + ")";
         bool both = practice && snap.p[0].valid && snap.p[1].valid;
+        pm::Tick(both, hideForPause);   // FRAME LAB row in the practice pause menu
+        revn::Tick(both);               // basic attacks as REVERSAL ATTACK choices
         if (both && snap.frame != lastFrame) { lastFrame = snap.frame; lastAdvance = now; }
         if (!both) lastAdvance = 0;
         inFight = both && (hideForPause || ij2::Frozen() || (lastAdvance && now - lastAdvance < 1500));
@@ -1145,10 +1633,7 @@ void UiDraw(float sw, float sh) {
         }
         if (haveIJ2 && snap.camPtr != lastCam) { Log("camera object %llX -> %llX", (unsigned long long)lastCam, (unsigned long long)snap.camPtr); lastCam = snap.camPtr; }
     }
-    if (!g_game.locked && inFight && hideForPause && g_ui.gameMenu && g_ui.showMeter) {
-        if (g_ui.classicMeter) DrawFrameMeter(sw, sh); else DrawFrameMeterGame(sw, sh);
-    }
-    if (!g_game.locked && !hideForPause && (inFight || g_cfg.demo)) {
+    if (!g_game.locked && (!hideForPause || g_ui.labScreen) && (inFight || g_cfg.demo)) {   // paused: only as a preview behind the options screen
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         if (g_ui.showBoxes)
             BoxesDraw(bg, g_cam, ctx, g_ui.showHurt, g_ui.showHit, g_ui.showThrow, g_ui.showPush, g_ui.showOther, g_ui.fill);
@@ -1185,7 +1670,8 @@ void UiDraw(float sw, float sh) {
                 bg->AddCircle(ImVec2(cx - 30, cy - 10), 30, IM_COL32(255, 48, 48, 255), 24, 2.f);
             }
         }
-        if (g_ui.showMeter) { if (g_ui.classicMeter) DrawFrameMeter(sw, sh); else DrawFrameMeterGame(sw, sh); }
+        g_pl.have = false;
+        if (g_ui.showMeter || g_pl.edit) DrawMeterPanel(sw, sh);   // the layout editor always shows the panel it edits
     }
     {
         // which menus are open survives a hot reload (kept in the process environment)
@@ -1197,22 +1683,51 @@ void UiDraw(float sw, float sh) {
             if (GetEnvironmentVariableA("IJ2FL_MENUS", b, sizeof(b)) && b[0]) {
                 int v = atoi(b);
                 g_ui.menuOpen = (v & 1) != 0;
-                g_ui.gameMenu = (v & 2) != 0;
                 saved = v;
             }
         }
-        int cur = (g_ui.menuOpen ? 1 : 0) | (g_ui.gameMenu ? 2 : 0);
+        int cur = g_ui.menuOpen ? 1 : 0;
         if (cur != saved) { saved = cur; char b[8]; snprintf(b, sizeof(b), "%d", cur); SetEnvironmentVariableA("IJ2FL_MENUS", b); }
     }
     {
-        static bool wasOpen = false;
-        if (g_ui.gameMenu && !wasOpen) g_gmFresh = true;
-        wasOpen = g_ui.gameMenu;
+        // the FRAME LAB row of the pause menu: pad A, Enter or a mouse click on it opens the options screen
+        static bool prevA = false, prevL = false;
+        static ULONGLONG lastClick = 0;
+        uint16_t pb = 0; int16_t lx = 0, ly = 0;
+        ibuf::RealPad(pb, lx, ly);
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+        const bool focused = fgPid == GetCurrentProcessId();
+        const bool enter = focused && (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
+        bool lmb = focused && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (lmb) {   // only clicks on the menu's side of the screen count (the game keeps a row lit after the mouse has left it)
+            POINT mp{};
+            HWND fgw = GetForegroundWindow();
+            if (GetCursorPos(&mp) && ScreenToClient(fgw, &mp) && mp.x > (LONG)(sw * 0.45f)) lmb = false;
+        }
+        const bool a = (pb & 0x1000) != 0 || enter;
+        const ULONGLONG nowT = GetTickCount64();
+        if (lmb && !prevL) lastClick = nowT;
+        static bool wasOn = false;
+        const bool on = inFight && hideForPause && !g_ui.gameMenu && pm::RowHighlighted();
+        // the game moves its cursor to the row under the mouse; a click counts whether that happened before or with it
+        const bool clicked = on && ((lmb && !prevL) || (!wasOn && nowT - lastClick < 300));
+        if (on != wasOn) { wasOn = on; if (g_cfg.verboseLog) Log("pausemenu: cursor %s FRAME LAB", on ? "on" : "off"); }
+        if (on && ((a && !prevA) || clicked)) { LabOpen(); Log("pausemenu: options screen opened (%s)", clicked ? "mouse" : "button"); }
+        prevA = a; prevL = lmb;
+        if (!g_ui.labScreen) g_ui.gameMenu = false;
+        if (!g_ui.gameMenu) { g_ui.labScreen = false; g_pl.edit = false; }
+    }
+    if (g_ui.gameMenu) g_kbHold = true;
+    else if (g_kbHold) {
+        bool any = false;
+        for (int vk : {VK_RETURN, VK_ESCAPE, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, (int)'Y'}) any = any || (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (!any) g_kbHold = false;
     }
     ibuf::SetCapture(g_ui.gameMenu);
-    dib::SetBlock(g_ui.gameMenu);
+    dib::SetBlock(g_ui.gameMenu || g_kbHold);
     bool hideMenus = shot::HidingMenus();   // a screenshot is being taken: only the overlay itself
-    if (g_ui.gameMenu && !hideMenus) DrawGameMenu(sw, sh);
+    if (g_ui.gameMenu && !hideMenus) DrawLabScreen(sw, sh);
     if (g_ui.menuOpen && !hideMenus) DrawMenu();
     {
         // once per game session: tell new users where the menu is
@@ -1227,7 +1742,7 @@ void UiDraw(float sw, float sh) {
             ImDrawList* fg = ImGui::GetForegroundDrawList();
             ImFont* f = g_uiFont ? g_uiFont : ImGui::GetFont();
             float k = sh / 1440.f, fs = 26 * k;
-            const char* t = "IJ2 FRAME LAB  -  press F2 for the menu";
+            const char* t = pm::RowUnavailable() ? "IJ2 FRAME LAB  -  press F2 for the options" : "IJ2 FRAME LAB  -  options: pause menu > FRAME LAB";
             ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, t);
             ImVec2 p(sw * 0.5f - ts.x * 0.5f, 60 * k);
             fg->AddRectFilled(ImVec2(p.x - 18 * k, p.y - 10 * k), ImVec2(p.x + ts.x + 18 * k, p.y + ts.y + 10 * k), IM_COL32(12, 20, 30, 220));

@@ -35,6 +35,9 @@ struct PlayerSnap {
     int32_t moveId = -1;             // info+0x2B8
     uintptr_t melee = 0;             // newest live MeleeCollisionObj owned by this fighter
     int meleeState = -1;             // 0 startup, 1 active, 2 recovery, 4 connected, -1 none
+    float animT = -1.f;              // the game's own animation clock for this fighter, in frames (-1 = unknown)
+    uintptr_t specMelee = 0;         // newest melee attack still in startup / active
+    float specStart = 0, specEnd = 0;   // its active window on the animation clock (end 100000 = open)
     bool striking = false;
     bool projAlive = false, projActive = false;
     bool contactNew = false;
@@ -93,6 +96,7 @@ uintptr_t GetObj(int plr);
 // Pause / step (implemented with the game's own dispatch freeze)
 void SetFrozen(bool f);
 bool Frozen();
+void LocLog(int lines);   // diagnostics: log the next N text lookups
 void StepOnce();
 void PollStep();                    // call from the render thread too (step must work while frozen)
 

@@ -32,6 +32,9 @@ uint32_t PressSeq();
 void SetCapture(bool on);
 // input changes (extended buffer, scripted test input) are only allowed in practice mode
 void SetAllowed(bool on);
+void SetVirtualPad(bool on);
+void SetBotMenus(bool on);
+bool Allowed();                // practice fight running     // scripted input allowed on menus (never in a fight outside practice mode)   // keep a neutral pad 1 connected when no controller is (scripted testing)
 void RealPad(uint16_t& buttons, int16_t& lx, int16_t& ly);
 bool GetPress(uint32_t n, uint16_t& buttons, uint16_t& dirs);
 }

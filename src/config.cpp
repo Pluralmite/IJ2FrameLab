@@ -83,6 +83,7 @@ bool Config::Load(const std::string& iniPath) {
     startVisible = IniBool(path, "General", "StartVisible", true);
     verboseLog = IniBool(path, "General", "VerboseLog", true);
     g_logVerbose = verboseLog;
+    testCommands = IniBool(path, "General", "TestCommands", false);
     menuScale = IniFloat(path, "General", "MenuScale", 1.0f);
     frameCounter = IniExpr(*this, "General", "FrameCounter");
     gameSpeed = IniExpr(*this, "General", "GameSpeed");

@@ -48,6 +48,7 @@ struct Config {
     bool demo = false;
     bool startVisible = true;
     bool verboseLog = true;
+    bool testCommands = false;   // command-file helpers that write game memory (poke, pinfo): development only
     float menuScale = 1.0f;
 
     mem::ExprPtr frameCounter;   // int32 global gameplay frame counter (optional)
