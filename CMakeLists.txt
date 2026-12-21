@@ -23,6 +23,11 @@ add_library(IJ2FrameLab SHARED
   src/trace.cpp
   src/buffer.cpp
   src/bot.cpp
+  src/pmpatch.cpp
+  src/pausemenu.cpp
+  src/framecells.cpp
+  src/revnorm.cpp
+  src/revnorm_names.cpp
   src/movelist.cpp
   src/dinput_block.cpp
   src/screenshot.cpp

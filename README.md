@@ -8,12 +8,36 @@ Download the ready-to-use build from [Nexus Mods](https://www.nexusmods.com/game
 
 ## Features
 
-- A frame data panel styled after the game's own move list: start-up, active, recovery, hit/block advantage, cancel and total, all measured live.
+- A frame data panel styled after the game's own move list: start-up, active, recovery, hit/block advantage, cancel and total, all measured live. It can show player 1, player 2 or both.
+- An advanced panel: a frame-by-frame timeline for both players with the length of every segment, gaps, move names, the frame an attack connected on, and measured numbers next to the move list's.
 - The game's official move-list data for every normal, string, special and super of every loaded character, read from memory and shown in pad notation.
 - Knockdown advantage, meaty and lingering projectile handling, and gaps in strings.
 - Hitboxes and hurtboxes, including projectiles, with separate opacity controls.
+- Basic attacks (1, 2, 3 alone and with a direction, and meter-burn B3 / F3) as choices in the game's own AI OPTIONS rows REVERSAL ATTACK and WAKEUP ATTACK.
 - Freeze and frame-step, HDR-safe screenshots, and an optional extended input buffer.
-- A controller-friendly in-game menu (F2).
+- A FRAME LAB entry in the practice pause menu, under PRACTICE OPTIONS, that opens a game-styled options screen. It works with pad, keyboard and mouse, and its options are remembered between game starts.
+- MOVE / RESIZE PANEL in that screen: drag the frame data panel to move it and drag its corner to resize it (pad: D-pad and LB / RB).
+
+## What's new in 1.1
+
+- **FRAME LAB in the pause menu.** A new row under PRACTICE OPTIONS opens the mod's options as a screen laid out like the game's AI OPTIONS, usable with pad, keyboard and mouse. It replaces the F2 menu; the screenshot, advanced settings and reload entries moved into it.
+- **Move and resize the panel.** MOVE / RESIZE PANEL puts the frame data panel in an edit mode: drag it, drag its corner, or use the D-pad and LB / RB.
+- **Options are saved** when the screen is left with ACCEPT.
+- **Advanced panel** (PANEL STYLE: ADVANCED). One cell per frame for both players, with separate colours for hit stun, block stun, knockdown, get-up, movement and super cinematics. The timeline holds the last exchange and starts again with the next action.
+- **Both players in the standard panel** (PANEL SHOWS: P1 / P2 / P1 + P2).
+- **Dummy normals** (DUMMY NORMALS, on by default). The practice dummy can use basic attacks and meter-burn B3 / F3 as its reversal or wake-up attack. They start on the first frame a button press can: one frame after a special reversal would, and after the part of the get-up that only accepts special moves.
+- **Active frames on hit** read "connected on / total", for example 1/3.
+- **More accurate start-up and active frames.** Moves are now split with the game's own animation clock. Checked against the move list on 13 characters: start-up matched on 753 of 773 moves before the last round of fixes, and on every move of the two characters re-run after it.
+- **Cancel advantage** is measured from the frame the cancel happened.
+
+### Known limits
+
+- String follow-ups are sometimes named as the hit before them, and some jump attacks and stance moves are not identified.
+- During a super the attacker's lead-in reads as hit stun on the timeline.
+- The dummy only reverses after blocking, not after being hit. That is the game's own behaviour.
+- Dummy normals were tested with Superman as the dummy. Other characters use the same path; the meter-burn timing was measured on his F3 and B3.
+- Mouse use of the FRAME LAB screen and the layout editor was tested at 2560 x 1440 only; the layout scales with the screen height.
+- The pause-menu row needs the game's current `PauseMenu.mko`. With a different game version the row does not appear; only then, F2 opens the same screen.
 
 ## Building
 
@@ -39,6 +63,14 @@ The build produces two files:
 
 Copy both, plus `dist/IJ2FrameLab.ini`, into `Injustice2\Binaries\Retail`.
 
+The logic that needs no game is tested on the host:
+
+```
+g++ -std=c++17 -Isrc tests/framecells_test.cpp src/framecells.cpp -o fc_test && ./fc_test
+g++ -std=c++17 -Isrc tests/revnorm_test.cpp src/revnorm_names.cpp -o rn_test && ./rn_test
+g++ -std=c++17 -Isrc tests/pmpatch_test.cpp src/pmpatch.cpp -o pm_test && ./pm_test <your game>/MKScript/PauseMenu.mko
+```
+
 ## Source layout
 
 | File | Purpose |
@@ -48,7 +80,10 @@ Copy both, plus `dist/IJ2FrameLab.ini`, into `Injustice2\Binaries\Retail`.
 | `src/ij2.cpp` | Game integration: player objects, collision objects, hurt/hit shapes, game mode, freeze/step |
 | `src/game.cpp` | Frame meter, move segmentation, advantage, knockdowns, gaps, move identification |
 | `src/movelist.cpp` | Reads the game's move-list frame data tables and turns names into notation |
-| `src/ui.cpp` | Frame data panel, F2 menu, advanced window |
+| `src/ui.cpp` | Frame data panels, FRAME LAB options screen and layout editor, advanced window |
+| `src/framecells.cpp` | The advanced panel's per-frame cells and runs (host-tested) |
+| `src/pausemenu.cpp`, `src/pmpatch.cpp` | The FRAME LAB row in the practice pause menu (the edit table is host-tested) |
+| `src/revnorm.cpp`, `src/revnorm_names.cpp` | Basic attacks as reversal / wake-up choices for the practice dummy |
 | `src/boxes.cpp` | Hitbox and hurtbox drawing |
 | `src/buffer.cpp` | XInput hook: extended input buffer, menu input capture |
 | `src/dinput_block.cpp` | Blocks keyboard input to the game while the menu is open |
@@ -87,7 +122,7 @@ The mod was split into four areas, each weighted by how much of the work it repr
 |---|---|---|---|
 | Frame data engine: move segmentation, start-up / active / recovery, hit and block advantage, knockdowns, meaty and lingering moves, gaps, move identification, reading the game's move list, notation | 40% | None | 40% |
 | Game integration: finding the game's functions and data in memory | 25% | I2Hook 7.5% | 17.5% |
-| Overlay UI: frame data panel, F2 menu, hitbox / hurtbox drawing, screenshots | 20% | Dear ImGui 7% | 13% |
+| Overlay UI: frame data panel, FRAME LAB options screen, hitbox / hurtbox drawing, screenshots | 20% | Dear ImGui 7% | 13% |
 | Hooking, input and loading: hooks, input buffer, menu input capture, hot reload | 15% | MinHook 4.5%, Ultimate ASI Loader 1.5% | 9% |
 | **Total** | **100%** | **20.5%** | **79.5%** |
 
@@ -99,11 +134,11 @@ The mod was split into four areas, each weighted by how much of the work it repr
   - The 8 collision signatures (hitboxes, hurtboxes, projectiles, strike tests).
   - Every data offset the mod reads, for example character identity, move IDs and frame state, special move names, game mode, pause state, the projectile armed flag and the move-list tables.
   - The practice-mode lock.
-- The UI built with ImGui: the frame data panel, F2 menu, advanced window, hitbox drawing with opacity control, and HDR-safe screenshots.
+- The UI built with ImGui: the frame data panel, FRAME LAB options screen, advanced window, hitbox drawing with opacity control, and HDR-safe screenshots.
 - The input buffer and menu capture (XInput), the DirectInput keyboard block, and the hot-reloading loader.
 
 **I2Hook by ermaccer (about 7.5%)**
-- 11 of the mod's 19 function signatures are taken from I2Hook's `plugin/PatternSolver.cpp`. They cover:
+- 11 of the mod's 21 function signatures are taken from I2Hook's `plugin/PatternSolver.cpp`. They cover:
   - The game tick (`MKProcDispatch`).
   - GameInfo and player info / object lookup.
   - Object positions, bones and names.
@@ -129,10 +164,10 @@ Non-blank source lines compiled into the mod:
 
 | Project | Lines | Share |
 |---|---|---|
-| Dear ImGui | 47,635 | 84.0% |
-| IJ2 Frame Lab | 6,078 | 10.7% |
-| MinHook | 2,949 | 5.2% |
-| I2Hook (signatures and hook, inside `src/ij2.cpp`) | 20 | 0.04% |
+| Dear ImGui | 47,635 | 81.3% |
+| IJ2 Frame Lab | 8,014 | 13.7% |
+| MinHook | 2,949 | 5.0% |
+| I2Hook (signatures and hook, inside `src/ij2.cpp`) | 20 | 0.03% |
 | Ultimate ASI Loader | Ships separately | n/a |
 
 Line count favours large general-purpose libraries and undercounts small but essential pieces like the I2Hook signatures. That is why the chart above uses the weighted estimate instead.
@@ -158,7 +193,7 @@ IJ2 Frame Lab was built with heavy use of AI. Pluralmite came up with the projec
 
 - Came up with the idea and decided what the mod should do.
 - Played and tested every build in-game. Compared the results with the game's own move list and reported what was wrong, such as move names, knockdown advantage and lingering-move timing.
-- Made the design decisions: pad notation, the F2 menu and its sliders, practice mode only, and making it open source.
+- Made the design decisions: pad notation, the FRAME LAB menu and its sliders, practice mode only, and making it open source.
 - Reviewed and published the releases.
 
 ### Accuracy
