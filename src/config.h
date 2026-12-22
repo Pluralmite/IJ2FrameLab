@@ -49,6 +49,7 @@ struct Config {
     bool startVisible = true;
     bool verboseLog = true;
     bool testCommands = false;   // command-file helpers that write game memory (poke, pinfo): development only
+    int testPadSlot = 0;         // development only (needs testCommands): the first pad shows up in this XInput slot (1-3) from the start
     float menuScale = 1.0f;
 
     mem::ExprPtr frameCounter;   // int32 global gameplay frame counter (optional)

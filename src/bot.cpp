@@ -207,7 +207,7 @@ void PollCommandFile(const std::string& dir) {
         else if (cmd == "ptrscan") { st.k = Step::PtrScan; std::getline(ss, st.text); }   // ptrscan <lo> <hi> <label>
         else if (cmd == "names") { st.k = Step::Names; std::getline(ss, st.text); }   // names <label>: log string pointers reachable from P1 (sim-frame step)
         else if (cmd == "peek") { st.k = Step::Peek; std::getline(ss, st.text); }   // peek <hexaddr> <bytes> <label>
-        else if ((cmd == "poke" || cmd == "pinfo" || cmd == "winmin" || cmd == "winback" || cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup" || cmd == "labtoggle") && !g_cfg.testCommands) { Log("bot: line %d: '%s' is a development command (TestCommands=1 in the ini)", ln, cmd.c_str()); continue; }
+        else if ((cmd == "poke" || cmd == "pinfo" || cmd == "winmin" || cmd == "winback" || cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup" || cmd == "labtoggle" || cmd == "padslot" || cmd == "padfirst") && !g_cfg.testCommands) { Log("bot: line %d: '%s' is a development command (TestCommands=1 in the ini)", ln, cmd.c_str()); continue; }
         else if (cmd == "poke") { st.k = Step::Poke; std::getline(ss, st.text); }   // RE helper: poke <hexaddr> <hexbytes> (writable heap memory only)
         else if (cmd == "winmin" || cmd == "winback") {   // test helper: send the game window away and bring it back (what alt-tab does)
             static HWND w = nullptr;
@@ -256,6 +256,10 @@ void PollCommandFile(const std::string& dir) {
             }
             continue;
         }
+        // test helpers for controllers that are not in the first XInput slot: padslot <0-3> moves the first pad (real or
+        // scripted) there, padfirst <0|1> makes the mod listen to the first slot only, as 1.1 did
+        else if (cmd == "padslot") { unsigned v = 0; ss >> v; ibuf::SetTestSlot(v); Log("bot: first pad now in XInput slot %u", v < 4 ? v : 0); continue; }
+        else if (cmd == "padfirst") { int v = 0; ss >> v; ibuf::SetTestFirstSlotOnly(v != 0); Log("bot: menus listen to %s", v ? "the first slot only" : "all slots"); continue; }
         else if (cmd == "labtoggle") { UiToggleLabScreen(); continue; }   // test helper: what F2 does when the pause-menu row is unavailable
         else if (cmd == "revdbg") { int a = 0; ss >> a; revn::DebugLog(a); continue; }   // test helper
         else if (cmd == "pinfo") { unsigned o = 0, v = 0; ss >> std::hex >> o >> std::dec >> v; revn::DebugSet(o, v); continue; }   // test helper: pinfo <offset hex> <byte>

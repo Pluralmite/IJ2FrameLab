@@ -3,6 +3,7 @@
 #include "log.h"
 #include "MinHook.h"
 #include "bot.h"
+#include "padmerge.h"
 #include <windows.h>
 #include <xinput.h>
 #include <atomic>
@@ -63,7 +64,28 @@ static void RecordPress(uint32_t v) {
     g_pressSeq = n;
 }
 
-static std::atomic<bool> g_capture{false}, g_drain{false};
+static std::atomic<bool> g_capture{false};
+static std::atomic<bool> g_drain[4];          // per slot: the game gets a neutral pad until this pad has been let go
+static padm::PadSet g_pads;                   // every slot, for the mod's own menus (the game listens to all four as well)
+static std::atomic<unsigned> g_testSlot{0};   // test helper: the first pad shows up in this slot and the first slot is empty
+static std::atomic<bool> g_testFirstOnly{false};   // test helper: listen to the first slot only, as 1.1 did
+void SetTestSlot(unsigned slot) { g_testSlot = slot < 4 ? slot : 0; g_pads.Clear(); }
+void SetTestFirstSlotOnly(bool on) { g_testFirstOnly = on; g_pads.Clear(); }
+// which real slot the game's slot reads; false = the game is told nothing is plugged in there
+static bool PhysSlot(DWORD idx, DWORD& phys) {
+    const DWORD t = g_testSlot.load();
+    phys = idx;
+    if (!t) return true;
+    if (idx == 0) return false;
+    if (idx == t) phys = 0;
+    return true;
+}
+static void ReportPad(DWORD idx, bool connected, const XINPUT_GAMEPAD* g) {
+    if (g_testFirstOnly && idx != 0) return;
+    padm::PadState s;
+    if (connected && g) { s.buttons = g->wButtons; s.lx = g->sThumbLX; s.ly = g->sThumbLY; }
+    g_pads.Report(idx, connected && g, s);
+}
 static std::atomic<bool> g_allowed{false};
 static std::atomic<bool> g_virtual{false};
 static std::atomic<bool> g_botMenus{false};
@@ -72,8 +94,10 @@ void SetVirtualPad(bool on) { g_virtual = on; }
 using XGetCapsFn = DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*);
 static XGetCapsFn o_XGetCaps = nullptr;
 static DWORD WINAPI h_XGetCaps(DWORD idx, DWORD flags, XINPUT_CAPABILITIES* c) {
-    DWORD r = o_XGetCaps(idx, flags, c);
-    if (idx == 0 && c && r != ERROR_SUCCESS && g_virtual) {
+    DWORD phys;
+    if (!PhysSlot(idx, phys)) return ERROR_DEVICE_NOT_CONNECTED;
+    DWORD r = o_XGetCaps(phys, flags, c);
+    if (phys == 0 && c && r != ERROR_SUCCESS && g_virtual) {
         memset(c, 0, sizeof(*c));
         c->Type = XINPUT_DEVTYPE_GAMEPAD; c->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
         c->Gamepad.wButtons = 0xF3FF; c->Gamepad.bLeftTrigger = c->Gamepad.bRightTrigger = 255;
@@ -84,40 +108,46 @@ static DWORD WINAPI h_XGetCaps(DWORD idx, DWORD flags, XINPUT_CAPABILITIES* c) {
 }
 void SetAllowed(bool on) { g_allowed = on; }
 bool Allowed() { return g_allowed; }
-static std::atomic<uint32_t> g_realBtn{0};
-static std::atomic<int32_t> g_realStick{0};
 void SetCapture(bool on) {
     if (on == g_capture.load()) return;
     g_capture = on;
-    if (!on) g_drain = true;
+    if (!on) for (auto& d : g_drain) d = true;
 }
 void RealPad(uint16_t& buttons, int16_t& lx, int16_t& ly) {
-    buttons = (uint16_t)g_realBtn.load();
-    int32_t v = g_realStick.load();
-    lx = (int16_t)(v & 0xFFFF); ly = (int16_t)((uint32_t)v >> 16);
+    const padm::PadState s = g_pads.Get();
+    buttons = s.buttons; lx = s.lx; ly = s.ly;
 }
-static void Neutral(XINPUT_STATE* st) {
-    if (!g_capture && !g_drain) return;
-    const XINPUT_GAMEPAD& g = st->Gamepad;
-    if (!g_capture && g.wButtons == 0 && std::abs((int)g.sThumbLX) < 9000 && std::abs((int)g.sThumbLY) < 9000 && g.bLeftTrigger < 40 &&
-        g.bRightTrigger < 40)
-        g_drain = false;
-    memset(&st->Gamepad, 0, sizeof(st->Gamepad));
-}
-static DWORD Captured(DWORD idx, XINPUT_STATE* st, DWORD r);
-static DWORD WINAPI h_XGetState(DWORD idx, XINPUT_STATE* st) {
-    DWORD r = o_XGetState(idx, st);
-    if (idx == 0 && st && r == ERROR_SUCCESS && !bot::Running()) {
-        g_realBtn = st->Gamepad.wButtons;
-        g_realStick = (int32_t)(((uint32_t)(uint16_t)st->Gamepad.sThumbLY << 16) | (uint16_t)st->Gamepad.sThumbLX);
-        if (g_capture || g_drain) { Neutral(st); return r; }
+// While the mod's screen is open the game gets a neutral pad in every slot, and after it closes each pad stays
+// neutral until it has been let go (so the press that closed the screen does not reach the game's menu).
+static bool Swallow(DWORD idx, XINPUT_STATE* st) {
+    if (idx >= 4) return false;
+    if (!g_capture) {
+        if (!g_drain[idx]) return false;
+        const XINPUT_GAMEPAD& g = st->Gamepad;
+        if (g.wButtons == 0 && std::abs((int)g.sThumbLX) < 9000 && std::abs((int)g.sThumbLY) < 9000 && g.bLeftTrigger < 40 &&
+            g.bRightTrigger < 40)
+            g_drain[idx] = false;
     }
-    return Captured(idx, st, r);
+    memset(&st->Gamepad, 0, sizeof(st->Gamepad));
+    return true;
 }
-static DWORD Captured(DWORD idx, XINPUT_STATE* st, DWORD r) {
+static DWORD Captured(DWORD idx, DWORD phys, XINPUT_STATE* st, DWORD r);
+static DWORD WINAPI h_XGetState(DWORD idx, XINPUT_STATE* st) {
+    DWORD phys;
+    if (!PhysSlot(idx, phys)) { ReportPad(idx, false, nullptr); return ERROR_DEVICE_NOT_CONNECTED; }
+    DWORD r = o_XGetState(phys, st);
+    if (st) {
+        if (!bot::Running()) {
+            ReportPad(idx, r == ERROR_SUCCESS, &st->Gamepad);
+            if (r == ERROR_SUCCESS && Swallow(idx, st)) return r;
+        } else if (phys != 0) ReportPad(idx, false, nullptr);   // a script is playing: only its pad counts
+    }
+    return Captured(idx, phys, st, r);
+}
+static DWORD Captured(DWORD idx, DWORD phys, XINPUT_STATE* st, DWORD r) {
     // scripted testing with no controller awake: the game stops reading input once pad 1 disconnects, so keep a
     // neutral virtual pad plugged in from the first script on (never for normal play)
-    if (idx == 0 && st && r != ERROR_SUCCESS && g_virtual && !bot::Running()) {
+    if (phys == 0 && st && r != ERROR_SUCCESS && g_virtual && !bot::Running()) {
         static bool logged = false;
         if (!logged) { logged = true; Log("ibuf: virtual pad active (no controller connected)"); }
         memset(st, 0, sizeof(*st));
@@ -125,7 +155,7 @@ static DWORD Captured(DWORD idx, XINPUT_STATE* st, DWORD r) {
         return ERROR_SUCCESS;
     }
     uint16_t botBtn;
-    if (idx == 0 && st && (g_allowed || g_botMenus) && bot::Override(botBtn)) {
+    if (phys == 0 && st && (g_allowed || g_botMenus) && bot::Override(botBtn)) {
         // scripted test input replaces the pad completely (also works with no pad connected)
         static DWORD packet = 1;
         memset(&st->Gamepad, 0, sizeof(st->Gamepad));
@@ -135,9 +165,8 @@ static DWORD Captured(DWORD idx, XINPUT_STATE* st, DWORD r) {
         static uint16_t last = 0;
         if (botBtn != last) { packet++; last = botBtn; }
         st->dwPacketNumber = packet;
-        g_realBtn = st->Gamepad.wButtons;   // the mod's own menus read the scripted pad like a real one ...
-        g_realStick = 0;
-        if (g_capture || g_drain) { Neutral(st); return ERROR_SUCCESS; }   // ... and the game does not see it meanwhile
+        ReportPad(idx, true, &st->Gamepad);                 // the mod's own menus read the scripted pad like a real one ...
+        if (Swallow(idx, st)) return ERROR_SUCCESS;         // ... and the game does not see it meanwhile
         {
             static WORD prevB = 0;
             WORD b = st->Gamepad.wButtons;
@@ -147,10 +176,14 @@ static DWORD Captured(DWORD idx, XINPUT_STATE* st, DWORD r) {
         }
         return ERROR_SUCCESS;
     }
-    static bool loggedPad[4] = {}, loggedNone = false, loggedPress = false;
+    static bool loggedPad[4] = {}, loggedNone = false, loggedPress[4] = {};
     if (idx < 4 && r == ERROR_SUCCESS && !loggedPad[idx]) { loggedPad[idx] = true; Log("ibuf: XInput pad %u connected", idx); }
     if (idx == 0 && r != ERROR_SUCCESS && !loggedNone) { loggedNone = true; Log("ibuf: XInput pad 0 not connected (keyboard/DirectInput device?)"); }
-    if (r != ERROR_SUCCESS || !st || idx != 0) return r;
+    if (idx < 4 && r == ERROR_SUCCESS && st && !loggedPress[idx] && (st->Gamepad.wButtons & kMask)) {
+        loggedPress[idx] = true;
+        Log("ibuf: first XInput button press seen on pad %u (%04X)", idx, st->Gamepad.wButtons);
+    }
+    if (r != ERROR_SUCCESS || !st || phys != 0) return r;
     {
         static WORD prevB = 0;
         WORD b = st->Gamepad.wButtons;
@@ -158,7 +191,6 @@ static DWORD Captured(DWORD idx, XINPUT_STATE* st, DWORD r) {
         if (pr) RecordPress((uint32_t)pr | ((uint32_t)(b & 0x000F) << 16));
         prevB = b;
     }
-    if (!loggedPress && (st->Gamepad.wButtons & kMask)) { loggedPress = true; Log("ibuf: first XInput button press seen (%04X)", st->Gamepad.wButtons); }
     std::lock_guard<std::mutex> l(g_mtx);
     WORD btn = st->Gamepad.wButtons;
     WORD pressed = (WORD)(btn & ~g_prevButtons & kMask);
@@ -185,7 +217,7 @@ void Init() {
     MH_STATUS s = MH_CreateHookApi(L"xinput9_1_0", "XInputGetState", (LPVOID)h_XGetState, (LPVOID*)&o_XGetState);
     MH_CreateHookApi(L"xinput9_1_0", "XInputGetCapabilities", (LPVOID)h_XGetCaps, (LPVOID*)&o_XGetCaps);
     if (s == MH_OK) s = MH_EnableHook(MH_ALL_HOOKS);
-    g_status = s == MH_OK ? "XInput hooked (pad 1)" : "XInput hook failed (" + std::to_string((int)s) + ")";
+    g_status = s == MH_OK ? "XInput hooked (menus: all pads, buffer: pad 1)" : "XInput hook failed (" + std::to_string((int)s) + ")";
     Log("ibuf: %s", g_status.c_str());
 }
 

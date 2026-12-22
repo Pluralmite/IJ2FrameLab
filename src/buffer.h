@@ -27,14 +27,18 @@ std::string Status();
 void LastPress(uint16_t& buttons, uint16_t& dirs);
 // numbered press history: PressSeq() = number of the latest press; Press(n) = that press (false if too old)
 uint32_t PressSeq();
-// the mod's own menu owns pad 1 while open: the game sees a neutral pad (and keeps seeing one until every
-// button is released after closing, so the press that closed it does not reach the game's menu)
+// the mod's own menu owns every pad while open: the game sees neutral pads (and each pad stays neutral after closing
+// until it has been let go, so the press that closed it does not reach the game's menu)
 void SetCapture(bool on);
 // input changes (extended buffer, scripted test input) are only allowed in practice mode
 void SetAllowed(bool on);
 void SetVirtualPad(bool on);
 void SetBotMenus(bool on);
 bool Allowed();                // practice fight running     // scripted input allowed on menus (never in a fight outside practice mode)   // keep a neutral pad 1 connected when no controller is (scripted testing)
+// the pads in all four XInput slots as one, for the mod's own menus (the game listens to every slot too)
 void RealPad(uint16_t& buttons, int16_t& lx, int16_t& ly);
+// test helpers: move the first pad (real or scripted) to another slot / listen to the first slot only as 1.1 did
+void SetTestSlot(unsigned slot);
+void SetTestFirstSlotOnly(bool on);
 bool GetPress(uint32_t n, uint16_t& buttons, uint16_t& dirs);
 }

@@ -13,6 +13,7 @@
 #include "pausemenu.h"
 #include "revnorm.h"
 #include "ui.h"
+#include "buffer.h"
 #include "screenshot.h"
 #include "log.h"
 #include "ij2.h"
@@ -299,6 +300,10 @@ static DWORD WINAPI InitThread(LPVOID) {
     g_cfg.Load(g_iniDir + "IJ2FrameLab.ini");
     g_cfg.baseDir = g_iniDir;
     UiLoadOptions();
+    if (g_cfg.testCommands && g_cfg.testPadSlot > 0 && g_cfg.testPadSlot < 4) {
+        ibuf::SetTestSlot((unsigned)g_cfg.testPadSlot);
+        Log("test: the first pad is presented in XInput slot %d", g_cfg.testPadSlot);
+    }
     ij2::Init();
 
     // Give the game time to create its own device first (not needed on a hot reload).

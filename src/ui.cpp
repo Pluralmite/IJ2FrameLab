@@ -12,7 +12,7 @@
 #include "trace.h"
 #include "buffer.h"
 #include "screenshot.h"
-#define IJ2FL_VERSION "1.1"
+#define IJ2FL_VERSION "1.1.1"
 #include <windows.h>
 #include <vector>
 #include <string>
