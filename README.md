@@ -10,7 +10,7 @@ Download the ready-to-use build from the [latest release](https://github.com/Plu
 
 You do not need a Nexus Mods account. Everything below comes from GitHub.
 
-1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.1.zip`. Do not take "Source code"; that is not the mod.
+1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.1.1.zip`. Do not take "Source code"; that is not the mod.
 2. **Unzip it.** Right-click the zip and choose **Extract All**. You get a folder named `IJ2FrameLab`.
 3. **Open the game folder.** In Steam, right-click **Injustice 2**, then **Manage** > **Browse local files**. Open `Binaries`, then `Retail`. You are in the right place if you see `Injustice2.exe`.
 4. **Add Ultimate ASI Loader.** Look for `dinput8.dll` in that folder. If it is there (for example because you use I2Hook), skip this step. If not, open the [Ultimate ASI Loader releases](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases), download `dinput8-x64.zip`, and copy the `dinput8.dll` inside it into the `Retail` folder.
@@ -44,6 +44,12 @@ You do not need a Nexus Mods account. Everything below comes from GitHub.
 - Freeze and frame-step, HDR-safe screenshots, and an optional extended input buffer.
 - A FRAME LAB entry in the practice pause menu, under PRACTICE OPTIONS, that opens a game-styled options screen. It works with pad, keyboard and mouse, and its options are remembered between game starts.
 - MOVE / RESIZE PANEL in that screen: drag the frame data panel to move it and drag its corner to resize it (pad: D-pad and LB / RB).
+
+## What's new in 1.1.1
+
+- **Fixed: FRAME LAB did not open with some controllers.** The game listens to all four controller slots, and the mod only listened to the first. With a controller in another slot (for example a hit box plugged in next to a pad, a wheel or a virtual controller), the menu played its select sound and nothing opened. The FRAME LAB row and its options screen now take input from a controller in any slot.
+
+The optional extended input buffer still reads the first controller slot only.
 
 ## What's new in 1.1
 
@@ -191,8 +197,8 @@ Non-blank source lines compiled into the mod:
 
 | Project | Lines | Share |
 |---|---|---|
-| Dear ImGui | 47,635 | 81.3% |
-| IJ2 Frame Lab | 8,014 | 13.7% |
+| Dear ImGui | 47,635 | 81.1% |
+| IJ2 Frame Lab | 8,122 | 13.8% |
 | MinHook | 2,949 | 5.0% |
 | I2Hook (signatures and hook, inside `src/ij2.cpp`) | 20 | 0.03% |
 | Ultimate ASI Loader | Ships separately | n/a |

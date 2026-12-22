@@ -22,6 +22,7 @@ add_library(IJ2FrameLab SHARED
   src/ij2.cpp
   src/trace.cpp
   src/buffer.cpp
+  src/padmerge.cpp
   src/bot.cpp
   src/pmpatch.cpp
   src/pausemenu.cpp
