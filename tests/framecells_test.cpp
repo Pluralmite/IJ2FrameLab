@@ -117,8 +117,24 @@ TEST(move_start_splits_a_run) {
     CHECK(r[0].count == 3 && r[1].first == 3 && r[1].count == 2);
 }
 
+// flags as measured in the game (26 Dec): take-off and flight of every jump. The low four bits are a number, not switches.
+TEST(no_jump_is_a_knockdown) {
+    std::vector<Step> s;
+    for (uint32_t f : {0x200Eu, 0x2009u, 0x2004u, 0x2005u, 0x2006u, 0x2007u}) Rep(s, Kind::HitStun, f, 5);
+    std::vector<Kind> k = Feed(s);
+    CHECK(Count(k, Kind::Busy) == 30 && Count(k, Kind::Down) == 0 && Count(k, Kind::GetUp) == 0);
+}
+
+// every state a defender was seen in after a hit or block (logs of 26 Dec): only the first list is a reaction
+TEST(own_movement_is_not_a_reaction) {
+    for (uint32_t f : {0x4600u, 0x4610u, 0x460Du, 0x6202u, 0x4A00u, 0x4B01u, 0x14201u}) CHECK(fc::Reacting(f));
+    for (uint32_t f : {0x2000u, 0x2001u, 0x100u, 0x101u, 0x2004u, 0x2005u, 0x2006u, 0x2007u, 0x200Eu, 0x2009u, 0x2010u, 0x2011u, 0x5200u, 0u}) CHECK(!fc::Reacting(f));
+}
+
 int main() {
+    RUN(own_movement_is_not_a_reaction);
     RUN(knockdown_sequence_from_log);
+    RUN(no_jump_is_a_knockdown);
     RUN(short_pause_before_getup);
     RUN(long_pause_ends_knockdown);
     RUN(jump_is_movement);

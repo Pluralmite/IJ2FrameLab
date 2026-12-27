@@ -74,6 +74,15 @@ TEST(clear_forgets_everything) {
     CHECK(p.Get().buttons == 0);
 }
 
+TEST(the_right_stick_of_any_pad_counts) {
+    PadSet p;
+    PadState a{}; a.rs = 2; a.buttons = 0xFFFF; a.lx = -1; a.ly = -1;
+    p.Report(2, true, a);
+    CHECK(p.Get().rs == 2 && p.Get().buttons == 0xFFFF && p.Get().lx == -1 && p.Get().ly == -1);
+    p.Report(2, false, {});
+    CHECK(p.Get().rs == 0);
+}
+
 int main() {
     RUN(a_press_on_a_pad_that_is_not_in_the_first_slot_is_seen);
     RUN(an_idle_pad_in_the_first_slot_does_not_hide_the_one_in_use);
@@ -83,6 +92,7 @@ int main() {
     RUN(the_stick_pushed_furthest_is_used);
     RUN(slots_outside_the_four_are_ignored);
     RUN(clear_forgets_everything);
+    RUN(the_right_stick_of_any_pad_counts);
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
