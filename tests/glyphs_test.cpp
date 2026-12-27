@@ -19,6 +19,7 @@ TEST(family_from_the_games_symbol) {
 }
 TEST(key_names) {
     CHECK(glyph::KeyLabel("[vk0D_INT]") == "Enter" && glyph::KeyLabel("[vk1B_INT]") == "Esc" && glyph::KeyLabel("[vk4A_INT]") == "J");
+    CHECK(glyph::KeyCode("[vk55_INT]") == 0x55 && glyph::KeyCode("[vkBA_INT] / [vk4F_INT]") == 0xBA && !glyph::KeyCode("[LTRIG]") && !glyph::KeyCode("[vkZZ_INT]") && !glyph::KeyCode(""));
     CHECK(glyph::KeyLabel("[vk37_FRA]") == "7" && glyph::KeyLabel("[vk79_INT]") == "F10" && glyph::KeyLabel("[vk62_INT]") == "Num 2");
     CHECK(glyph::KeyLabel("[vk08_GER]") == "Backspace" && glyph::KeyLabel("[vkA0_INT]") == "Shift" && glyph::KeyLabel("[vk26_INT]") == "Up");
     CHECK(glyph::KeyLabel("[vkBC_INT] / [vkBE_INT]") == "," && glyph::KeyLabel("[vkC0_INT]") == "`");
@@ -27,6 +28,7 @@ TEST(key_names) {
 TEST(button_names_per_family) {
     CHECK(glyph::PadLabel(Family::Xbox, Button::RB) == "RB" && glyph::PadLabel(Family::PlayStation, Button::RB) == "R1");
     CHECK(glyph::PadLabel(Family::Xbox, Button::LB) == "LB" && glyph::PadLabel(Family::PlayStation, Button::LB) == "L1");
+    CHECK(glyph::PadLabel(Family::Xbox, Button::Back) == "BACK" && glyph::PadLabel(Family::PlayStation, Button::Back) == "TOUCHPAD");
     CHECK(glyph::PadLabel(Family::Xbox, Button::L3) == "L3" && glyph::PadLabel(Family::PlayStation, Button::R3) == "R3");
     CHECK(glyph::PadLabel(Family::Xbox, Button::A) == "A" && glyph::PadLabel(Family::PlayStation, Button::A) == "CROSS");
 }
