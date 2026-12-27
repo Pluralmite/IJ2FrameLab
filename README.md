@@ -1,8 +1,8 @@
 # IJ2 Frame Lab
 
-Live frame data, hitboxes and hurtboxes for **Injustice 2** (PC, Steam) Practice mode.
+Live frame data, hitboxes and hurtboxes for **Injustice 2** (PC, Steam) Practice mode, and replay takeover, rewind and fast forward for match replays.
 
-> **Practice mode only.** The overlay and every input feature turn themselves off in any other game mode. Never use mods online.
+> **Practice mode and match replays only.** The overlay and every input feature turn themselves off in any other game mode. Never use mods online.
 
 Download the ready-to-use build from the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest) on this page or from [Nexus Mods](https://www.nexusmods.com/injustice2/mods/13). Both have the same file. This repository is the source code.
 
@@ -10,7 +10,7 @@ Download the ready-to-use build from the [latest release](https://github.com/Plu
 
 You do not need a Nexus Mods account. Everything below comes from GitHub.
 
-1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.2.zip`. Do not take "Source code"; that is not the mod.
+1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.3.zip`. Do not take "Source code"; that is not the mod.
 2. **Unzip it.** Right-click the zip and choose **Extract All**. You get a folder named `IJ2FrameLab`.
 3. **Open the game folder.** In Steam, right-click **Injustice 2**, then **Manage** > **Browse local files**. Open `Binaries`, then `Retail`. You are in the right place if you see `Injustice2.exe`.
 4. **Add Ultimate ASI Loader.** Look for `dinput8.dll` in that folder. If it is there (for example because you use I2Hook), skip this step. If not, open the [Ultimate ASI Loader releases](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases), download `dinput8-x64.zip`, and copy the `dinput8.dll` inside it into the `Retail` folder.
@@ -44,10 +44,36 @@ You do not need a Nexus Mods account. Everything below comes from GitHub.
 - Basic attacks (1, 2, 3 alone and with a direction, and meter-burn B3 / F3) as choices in the game's own AI OPTIONS rows REVERSAL ATTACK and WAKEUP ATTACK.
 - Dummy recordings: six slots per character, recorded and played at random with one button each, also as wake-up, after a block or after a hit.
 - Change characters and stage from the pause menu, without the select screen.
+- Match replays: take over either fighter at any moment and retry it, rewind, fast forward.
 - RESET shortcuts: hold a direction with RESET to move the fight to a corner, to the middle, or to swap sides.
 - Freeze and frame-step, HDR-safe screenshots, and an optional extended input buffer.
 - A FRAME LAB entry in the practice pause menu, under PRACTICE OPTIONS, that opens a game-styled options screen. It works with pad, keyboard and mouse, and its options are remembered between game starts.
 - MOVE / RESIZE PANEL in that screen: drag the frame data panel to move it and drag its corner to resize it (pad: D-pad and LB / RB).
+
+## What's new in 1.3
+
+Everything new is in the game's own match replays: main menu > EXTRAS > MATCH REPLAYS.
+
+- **Replay takeover.** Step into a replay as either fighter and try a moment again yourself.
+  - Click **LS** to take over player 1 or **RS** for player 2 (keyboard: F9 and F10), or pick TAKE OVER P1 / TAKE OVER P2 in the pause menu. After a short countdown the fighter is yours for ten seconds. The other fighter keeps doing what was recorded.
+  - **RETRY** (BACK) puts the fight back to the moment you took over, as often as you like. It also works after the ten seconds are over and after a knockout.
+  - The same stick click gives control back, and the replay goes on from that moment as it was recorded.
+- **Rewind and fast forward.** Hold **LT** and the fight runs backwards; hold **RT** to fast forward. The speed goes from 2x to 4x to 8x the longer you hold. Let go and the replay plays on from there. You can take over at any point, also while rewinding.
+  - On a keyboard these are the keys you have on LT and RT in a fight (U and O unless you changed them).
+  - A small box shows the direction, the speed and the time in the fight.
+- **Frame data, hitboxes and FRAME LAB in replays.** They work there as in Practice mode, and FRAME LAB is a row in the replay's pause menu.
+- **The prompts are in the game's own line** at the bottom of the replay, with the buttons of the device you use.
+
+### Known limits
+
+- Rewind goes back to the last stage transition at most, not past it.
+- A super is one step for the rewind: it goes from its end to its start. Pressing LT during a super takes effect when the super is over. Taking over during a super waits the same way.
+- Fast forward runs at normal speed during supers and stage transitions.
+- Stage transitions are off while you have taken over.
+- The other fighter does not react to you. It repeats its recorded inputs, wherever you stand.
+- Rewinding needs memory: up to about 2 GB more while a replay runs. It is given back when the replay ends.
+- Tested with replays of private online matches, on one PC.
+- PlayStation prompts have not been tested with a real PlayStation controller.
 
 ## What's new in 1.2
 
@@ -167,13 +193,16 @@ The other files in `tests/` have their build command in the first lines.
 | `src/dummyrec.cpp`, `src/recmix.cpp`, `src/recui.cpp` | Dummy recordings: recording and playing inputs, choosing what plays next (host-tested), the box under the health bars |
 | `src/framecells.cpp` | The advanced panel's per-frame cells and runs (host-tested) |
 | `src/playerselect.cpp`, `src/pickmodel.cpp`, `src/quickload.cpp`, `src/script.cpp` | PLAYER SELECT submenu: its rows, the picking (host-tested), loading the fight again, calls into the game's menu scripts |
+| `src/replay.cpp` | Match replays: takeover, rewind and fast forward, the rows and prompts in the replay |
+| `src/replaymodel.cpp`, `src/scrubmodel.cpp` | The rules of a takeover and of rewind / fast forward (host-tested) |
+| `src/savering.cpp`, `src/places.cpp`, `src/spoken.cpp` | Keeping the game's own save states for a whole match (places and spoken lines are host-tested) |
 | `src/pausemenu.cpp`, `src/pmpatch.cpp` | The FRAME LAB row in the practice pause menu (the edit table is host-tested) |
 | `src/revnorm.cpp`, `src/revnorm_names.cpp` | Basic attacks as reversal / wake-up choices for the practice dummy |
 | `src/boxes.cpp` | Hitbox and hurtbox drawing |
 | `src/buffer.cpp`, `src/latepress.cpp` | XInput hook: extended input buffer (which presses to repeat is host-tested), menu input capture |
 | `src/dinput_block.cpp` | Blocks keyboard input to the game while the menu is open |
 | `src/screenshot.cpp` | Back-buffer PNG screenshots |
-| `src/bot.cpp` | Scripted test input and diagnostics (command file), practice mode only |
+| `src/bot.cpp` | Scripted test input and diagnostics (command file), practice mode and replays only |
 
 ## Third-party code and credits
 
@@ -218,12 +247,12 @@ The mod was split into four areas, each weighted by how much of the work it repr
 - Most of the game integration in `src/ij2.cpp`:
   - The 8 collision signatures (hitboxes, hurtboxes, projectiles, strike tests).
   - Every data offset the mod reads, for example character identity, move IDs and frame state, special move names, game mode, pause state, the projectile armed flag and the move-list tables.
-  - The practice-mode lock.
+  - The lock to practice mode and match replays.
 - The UI built with ImGui: the frame data panel, FRAME LAB options screen, advanced window, hitbox drawing with opacity control, and HDR-safe screenshots.
 - The input buffer and menu capture (XInput), the DirectInput keyboard block, and the hot-reloading loader.
 
 **I2Hook by ermaccer (about 7.5%)**
-- 11 of the mod's 37 function signatures are taken from I2Hook's `plugin/PatternSolver.cpp`. They cover:
+- 11 of the mod's about 60 function signatures are taken from I2Hook's `plugin/PatternSolver.cpp`. They cover:
   - The game tick (`MKProcDispatch`).
   - GameInfo and player info / object lookup.
   - Object positions, bones and names.
@@ -249,9 +278,9 @@ Non-blank source lines compiled into the mod:
 
 | Project | Lines | Share |
 |---|---|---|
-| Dear ImGui | 47,635 | 75.8% |
-| IJ2 Frame Lab | 12,229 | 19.5% |
-| MinHook | 2,949 | 4.7% |
+| Dear ImGui | 47,635 | 73.6% |
+| IJ2 Frame Lab | 14,160 | 21.9% |
+| MinHook | 2,949 | 4.6% |
 | I2Hook (signatures and hook, inside `src/ij2.cpp`) | 20 | 0.03% |
 | Ultimate ASI Loader | Ships separately | n/a |
 
@@ -278,7 +307,7 @@ IJ2 Frame Lab was built with heavy use of AI. Pluralmite came up with the projec
 
 - Came up with the idea and decided what the mod should do.
 - Played and tested every build in-game. Compared the results with the game's own move list and reported what was wrong, such as move names, knockdown advantage and lingering-move timing.
-- Made the design decisions: pad notation, the FRAME LAB menu and its sliders, practice mode only, and making it open source.
+- Made the design decisions: pad notation, the FRAME LAB menu and its sliders, practice mode and replays only, and making it open source.
 - Reviewed and published the releases.
 
 ### Accuracy

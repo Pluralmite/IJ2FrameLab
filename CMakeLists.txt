@@ -44,6 +44,12 @@ add_library(IJ2FrameLab SHARED
   src/pickmodel.cpp
   src/resetmodel.cpp
   src/resetkeys.cpp
+  src/replaymodel.cpp
+  src/savering.cpp
+  src/scrubmodel.cpp
+  src/spoken.cpp
+  src/places.cpp
+  src/replay.cpp
   src/hittext.cpp
   src/dummyrec.cpp
   src/revnorm_names.cpp
