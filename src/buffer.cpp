@@ -3,6 +3,8 @@
 #include "log.h"
 #include "MinHook.h"
 #include "bot.h"
+#include "ij2.h"
+#include "latepress.h"
 #include "padmerge.h"
 #include <windows.h>
 #include <xinput.h>
@@ -32,8 +34,7 @@ static std::atomic<bool> g_busy{false};
 static std::atomic<int> g_slot{-1};
 
 static std::mutex g_mtx;
-struct Press { uint64_t tick; WORD buttons; bool gameBufferedAtPress; };
-static std::deque<Press> g_presses;      // presses during the current busy period (+ a few after)
+static late::Buffer g_late;              // which presses to repeat
 static WORD g_prevButtons = 0;
 // injection
 static WORD g_injectMask = 0;
@@ -83,7 +84,7 @@ static bool PhysSlot(DWORD idx, DWORD& phys) {
 static void ReportPad(DWORD idx, bool connected, const XINPUT_GAMEPAD* g) {
     if (g_testFirstOnly && idx != 0) return;
     padm::PadState s;
-    if (connected && g) { s.buttons = g->wButtons; s.lx = g->sThumbLX; s.ly = g->sThumbLY; }
+    if (connected && g) { s.buttons = g->wButtons; s.lx = g->sThumbLX; s.ly = g->sThumbLY; s.rs = (uint8_t)((g->sThumbRY > 20000) | (g->sThumbRY < -20000) << 1 | (g->sThumbRX < -20000) << 2 | (g->sThumbRX > 20000) << 3); }
     g_pads.Report(idx, connected && g, s);
 }
 static std::atomic<bool> g_allowed{false};
@@ -117,6 +118,7 @@ void RealPad(uint16_t& buttons, int16_t& lx, int16_t& ly) {
     const padm::PadState s = g_pads.Get();
     buttons = s.buttons; lx = s.lx; ly = s.ly;
 }
+uint8_t RealRightStick() { return g_pads.Get().rs; }
 // While the mod's screen is open the game gets a neutral pad in every slot, and after it closes each pad stays
 // neutral until it has been let go (so the press that closed the screen does not reach the game's menu).
 static bool Swallow(DWORD idx, XINPUT_STATE* st) {
@@ -144,6 +146,27 @@ static DWORD WINAPI h_XGetState(DWORD idx, XINPUT_STATE* st) {
     }
     return Captured(idx, phys, st, r);
 }
+// the extended buffer on what the game is about to read from pad 1
+static void Extend(XINPUT_STATE* st) {
+    std::lock_guard<std::mutex> l(g_mtx);
+    WORD btn = st->Gamepad.wButtons;
+    WORD pressed = (WORD)(btn & ~g_prevButtons & kMask);
+    g_prevButtons = btn;
+    uint64_t tick = g_tick.load();
+    if (pressed) g_late.Add(tick, pressed, g_capture || !g_allowed || ij2::GamePaused());
+    // extended buffer: rewrite the report around the first free frame
+    if (!g_allowed) { g_injectPhase = 0; g_injectMask = 0; }
+    if (g_injectPhase == 1) {
+        st->Gamepad.wButtons &= (WORD)~g_injectMask;          // force a release edge
+        g_injectPhase = 2;
+        g_injectPolls = 0;
+    } else if (g_injectPhase >= 2) {
+        st->Gamepad.wButtons |= g_injectMask;                  // then press
+        if (++g_injectPolls >= 3) { g_injectPhase = 0; g_injectMask = 0; }
+    }
+}
+static std::atomic<bool> g_botBuffer{false};
+void SetBotBuffer(bool on) { g_botBuffer = on; }
 static DWORD Captured(DWORD idx, DWORD phys, XINPUT_STATE* st, DWORD r) {
     // scripted testing with no controller awake: the game stops reading input once pad 1 disconnects, so keep a
     // neutral virtual pad plugged in from the first script on (never for normal play)
@@ -174,6 +197,7 @@ static DWORD Captured(DWORD idx, DWORD phys, XINPUT_STATE* st, DWORD r) {
             if (pr) RecordPress((uint32_t)pr | ((uint32_t)(b & 0x000F) << 16));
             prevB = b;
         }
+        if (g_botBuffer) Extend(st);
         return ERROR_SUCCESS;
     }
     static bool loggedPad[4] = {}, loggedNone = false, loggedPress[4] = {};
@@ -191,25 +215,7 @@ static DWORD Captured(DWORD idx, DWORD phys, XINPUT_STATE* st, DWORD r) {
         if (pr) RecordPress((uint32_t)pr | ((uint32_t)(b & 0x000F) << 16));
         prevB = b;
     }
-    std::lock_guard<std::mutex> l(g_mtx);
-    WORD btn = st->Gamepad.wButtons;
-    WORD pressed = (WORD)(btn & ~g_prevButtons & kMask);
-    g_prevButtons = btn;
-    uint64_t tick = g_tick.load();
-    if (pressed) {
-        g_presses.push_back({tick, pressed, false});
-        while (g_presses.size() > 32) g_presses.pop_front();
-    }
-    // extended buffer: rewrite the report around the first free frame
-    if (!g_allowed) { g_injectPhase = 0; g_injectMask = 0; }
-    if (g_injectPhase == 1) {
-        st->Gamepad.wButtons &= (WORD)~g_injectMask;          // force a release edge
-        g_injectPhase = 2;
-        g_injectPolls = 0;
-    } else if (g_injectPhase >= 2) {
-        st->Gamepad.wButtons |= g_injectMask;                  // then press
-        if (++g_injectPolls >= 3) { g_injectPhase = 0; g_injectMask = 0; }
-    }
+    Extend(st);
     return r;
 }
 
@@ -232,8 +238,6 @@ std::vector<ProbeRow> Rows() {
 void OnTick(uint64_t tick, bool p1Valid, uint32_t flags, uintptr_t p1Obj, bool /*unused*/) {
     g_tick = tick;
     if (!p1Valid) return;
-    static bool wasBusy = false;
-    static uint64_t busySince = 0;
     bool busy = flags != 0;
     // game's own buffered-move slot: [obj+0xA20]+0x330, 0x80000000 = empty
     int slot = -1;
@@ -246,8 +250,11 @@ void OnTick(uint64_t tick, bool p1Valid, uint32_t flags, uintptr_t p1Obj, bool /
     g_busy = busy;
 
     std::lock_guard<std::mutex> l(g_mtx);
-    if (slot >= 0)
-        for (auto& p : g_presses) if (p.tick > busySince) p.gameBufferedAtPress = true;
+    static uint64_t lastTick = 0;
+    if (tick < lastTick) { g_eval.clear(); g_injectPhase = 0; g_injectMask = 0; }   // another fight
+    lastTick = tick;
+    std::vector<late::Press> during;
+    const bool freeNow = g_late.Tick(tick, busy, slot >= 0, during);
 
     // resolve probe rows waiting to see whether the move came out
     for (size_t i = 0; i < g_eval.size();) {
@@ -263,33 +270,23 @@ void OnTick(uint64_t tick, bool p1Valid, uint32_t flags, uintptr_t p1Obj, bool /
         } else ++i;
     }
 
-    if (busy && !wasBusy) { busySince = tick; }
-    if (!busy && wasBusy) {
-        // first free tick: evaluate presses made during the busy period
-        WORD lateMask = 0;
+    if (freeNow) {
         uint64_t newest = 0;
-        bool gameHas = false;
-        for (auto& p : g_presses) {
-            if (p.tick <= busySince) continue;   // the press that started this action
-            int early = (int)(tick - p.tick);
-            if (g_probe && early <= 20) {   // ignore string/combo presses made long before recovery
-                ProbeRow r{p.tick, early, false, p.gameBufferedAtPress, false, p.buttons};
-                g_eval.push_back({r, tick});
-            }
-            if (early <= g_window) { lateMask |= p.buttons; newest = p.tick; }
-            gameHas |= p.gameBufferedAtPress;
+        for (auto& p : during) {
+            newest = p.tick;
+            const int early = (int)(tick - p.tick);
+            if (g_probe && early <= 20) g_eval.push_back({ProbeRow{p.tick, early, false, p.gameHasIt, false, p.buttons}, tick});   // not presses made long before recovery
         }
         // extended buffer: only when the game did not buffer it itself
-        if (g_enabled && lateMask && !gameHas && slot < 0) {
-            g_injectMask = lateMask;
+        const uint16_t again = g_enabled && slot < 0 ? late::Buffer::Again(during, tick, g_window) : 0;
+        if (again) {
+            g_injectMask = again;
             g_injectPhase = 1;
             g_injectArmTick = tick;
-            Log("ibuf: re-pressing %04X on free tick %llu", lateMask, (unsigned long long)tick);
+            Log("ibuf: re-pressing %04X on free tick %llu", again, (unsigned long long)tick);
             for (auto& e : g_eval) if (e.row.pressTick == newest) e.row.injected = true;
         }
-        g_presses.clear();
     }
-    wasBusy = busy;
 }
 
 } // namespace ibuf

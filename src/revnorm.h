@@ -9,12 +9,16 @@
 // game's "perform command" function is hooked and ours are played on the first frame a press can register; for the
 // meter-burn versions the meter-burn button follows a few frames into the attack. The added entries are taken out
 // again when the fight is over, the option is switched off or the mod unloads.
+#include <cstdint>
 #include <string>
 
 namespace revn {
 
 // Render thread, every frame. offlinePractice: in a practice-mode fight.
 void Tick(bool offlinePractice);
+
+// The game's practice settings (GPracticeInfo), or 0 when this game build is not recognised. Looked up once.
+uintptr_t PracticeInfo();
 
 // Takes the appended entries out again. Safe to call more than once.
 void Shutdown();

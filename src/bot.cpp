@@ -1,3 +1,5 @@
+#include "quickload.h"
+#include "dummyrec.h"
 #include "bot.h"
 #include "revnorm.h"
 #include "config.h"
@@ -36,7 +38,7 @@ bool GameReallyInFront();   // dllmain.cpp
 
 namespace bot {
 
-struct Step { enum K { Pad, Wait, WaitFree, Mark, Reload, Dump, RPad, RWait, Rec, Find, Geo, Peek, Names, PtrScan, Sweep, Require, Scan, Poke, Shot } k; int frames = 0; int dir = 5; uint16_t buttons = 0; std::string text; };
+struct Step { enum K { Pad, Wait, WaitFree, Mark, Reload, Dump, RPad, RWait, Rec, Find, Geo, Peek, Names, PtrScan, Sweep, Require, Scan, Poke, Shot, DRec, Freeze, RKey, RClick, QL } k; int frames = 0; int dir = 5; uint16_t buttons = 0; std::string text; };
 
 static std::mutex g_mtx;
 static std::deque<Step> g_steps;
@@ -45,8 +47,30 @@ static std::atomic<uint16_t> g_out{0};
 static int g_left = 0;          // frames left in the current step
 static int g_freeRun = 0;
 static bool g_stepStarted = false;
+static ULONGLONG g_clickAt = 0;
 static std::string g_status = "idle";
 static bool g_facingRight = true;
+
+static bool SendKey(int vk, bool down) {
+    if (down && !GameReallyInFront()) { Log("bot: key %02X refused: the game window is not in front", vk); return false; }
+    INPUT in{}; in.type = INPUT_KEYBOARD;
+    in.ki.wVk = (WORD)vk; in.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    if (vk >= VK_PRIOR && vk <= VK_DOWN) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (!down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
+    SendInput(1, &in, sizeof(INPUT));
+    return true;
+}
+static bool MoveMouse(int x, int y) {   // in the game window, sent as the mouse driver would report it
+    if (!GameReallyInFront()) { Log("bot: mouse refused: the game window is not in front"); return false; }
+    POINT sp{x, y};
+    ClientToScreen(GetForegroundWindow(), &sp);
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN), vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    in.mi.dx = (LONG)(((sp.x - vx) * 65535LL + (vw - 1) / 2) / (vw - 1)); in.mi.dy = (LONG)(((sp.y - vy) * 65535LL + (vh - 1) / 2) / (vh - 1));
+    SendInput(1, &in, sizeof(in));
+    return true;
+}
+static void MouseButton(bool down) { INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; SendInput(1, &in, sizeof(in)); }
 
 static uint16_t ButtonBit(const std::string& t) {
     if (t == "A") return XINPUT_GAMEPAD_A;
@@ -57,6 +81,12 @@ static uint16_t ButtonBit(const std::string& t) {
     if (t == "RB") return XINPUT_GAMEPAD_RIGHT_SHOULDER;
     if (t == "BACK") return XINPUT_GAMEPAD_BACK;
     if (t == "START") return XINPUT_GAMEPAD_START;
+    if (t == "UP") return XINPUT_GAMEPAD_DPAD_UP;       // as on the screen; the digits are relative to P1's facing
+    if (t == "DOWN") return XINPUT_GAMEPAD_DPAD_DOWN;
+    if (t == "LEFT") return XINPUT_GAMEPAD_DPAD_LEFT;
+    if (t == "RIGHT") return XINPUT_GAMEPAD_DPAD_RIGHT;
+    if (t == "L3") return XINPUT_GAMEPAD_LEFT_THUMB;
+    if (t == "R3") return XINPUT_GAMEPAD_RIGHT_THUMB;
     if (t == "LT") return 0x0400;   // triggers are analog - flagged in unused bits, applied in Override
     if (t == "RT") return 0x0800;
     return 0;
@@ -186,6 +216,9 @@ void PollCommandFile(const std::string& dir) {
         } else if (cmd == "wait") { st.k = Step::Wait; ss >> st.frames; }
         else if (cmd == "waitfree") { st.k = Step::WaitFree; st.frames = 600; ss >> st.frames; }
         else if (cmd == "mark") { st.k = Step::Mark; std::getline(ss, st.text); }
+        else if (cmd == "drec" && g_cfg.testCommands) { st.k = Step::DRec; std::getline(ss, st.text); }   // dummy recordings, see drec::Command
+        else if (cmd == "ql" && g_cfg.testCommands) { st.k = Step::QL; std::getline(ss, st.text); }   // ql <stage|-> <p1|-> <p2|->: load the fight again (pause menu open)
+        else if (cmd == "freeze" && g_cfg.testCommands) { st.k = Step::Freeze; std::getline(ss, st.text); }   // freeze 0|1, as F5
         else if (cmd == "reload") { st.k = Step::Reload; }
         else if (cmd == "shot") { st.k = Step::Shot; ss >> st.text; }   // screenshot at this point of the script ("screenshot" fires when the script loads)
         else if (cmd == "traceshape") { ij2::ArmShapeTrace(); continue; }
@@ -198,6 +231,8 @@ void PollCommandFile(const std::string& dir) {
             st.k = Step::RPad;
             if (st.frames <= 0 || !ParseInput(in, st.dir, st.buttons)) { Log("bot: line %d bad rpad command", ln); continue; }
         }
+        else if (cmd == "rkey" && g_cfg.testCommands) { st.k = Step::RKey; ss >> st.frames >> std::hex >> st.dir >> std::dec; }   // rkey <ms> <vk hex>: a real key, game window in front only
+        else if (cmd == "rclick" && g_cfg.testCommands) { st.k = Step::RClick; st.frames = 80; std::getline(ss, st.text); }          // rclick <x> <y>: move the real mouse there and click ("rclick x y -": move only)
         else if (cmd == "rwait") { st.k = Step::RWait; ss >> st.frames; }
         else if (cmd == "sweep") { st.k = Step::Sweep; ss >> st.text; }     // sweep [opponent prefix]: test every move of P1's character
         else if (cmd == "require") { st.k = Step::Require; }                // abort the script unless a practice fight is running
@@ -207,7 +242,7 @@ void PollCommandFile(const std::string& dir) {
         else if (cmd == "ptrscan") { st.k = Step::PtrScan; std::getline(ss, st.text); }   // ptrscan <lo> <hi> <label>
         else if (cmd == "names") { st.k = Step::Names; std::getline(ss, st.text); }   // names <label>: log string pointers reachable from P1 (sim-frame step)
         else if (cmd == "peek") { st.k = Step::Peek; std::getline(ss, st.text); }   // peek <hexaddr> <bytes> <label>
-        else if ((cmd == "poke" || cmd == "pinfo" || cmd == "winmin" || cmd == "winback" || cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup" || cmd == "labtoggle" || cmd == "padslot" || cmd == "padfirst") && !g_cfg.testCommands) { Log("bot: line %d: '%s' is a development command (TestCommands=1 in the ini)", ln, cmd.c_str()); continue; }
+        else if ((cmd == "poke" || cmd == "pinfo" || cmd == "winmin" || cmd == "winback" || cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup" || cmd == "labtoggle" || cmd == "padslot" || cmd == "padfirst" || cmd == "drec") && !g_cfg.testCommands) { Log("bot: line %d: '%s' is a development command (TestCommands=1 in the ini)", ln, cmd.c_str()); continue; }
         else if (cmd == "poke") { st.k = Step::Poke; std::getline(ss, st.text); }   // RE helper: poke <hexaddr> <hexbytes> (writable heap memory only)
         else if (cmd == "winmin" || cmd == "winback") {   // test helper: send the game window away and bring it back (what alt-tab does)
             static HWND w = nullptr;
@@ -232,38 +267,22 @@ void PollCommandFile(const std::string& dir) {
         else if (cmd == "mouse" || cmd == "mdown" || cmd == "mup" || cmd == "key" || cmd == "keyup") {
             // test helpers: the real mouse and keyboard, so only while the game window really is in front
             if (!GameReallyInFront()) { Log("bot: '%s' refused: the game window is not in front", cmd.c_str()); continue; }
-            if (cmd == "mouse") {   // mouse <x> <y> in the game window, sent as the mouse driver would report it (raw input sees it too)
-                int x = 0, y = 0; ss >> x >> y;
-                POINT sp{x, y};
-                ClientToScreen(GetForegroundWindow(), &sp);
-                const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN), vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-                in.mi.dx = (LONG)(((sp.x - vx) * 65535LL + (vw - 1) / 2) / (vw - 1)); in.mi.dy = (LONG)(((sp.y - vy) * 65535LL + (vh - 1) / 2) / (vh - 1));
-                SendInput(1, &in, sizeof(in));
-                POINT pt{}; GetCursorPos(&pt);
-                Log("bot: mouse to %d,%d in the window (screen %ld,%ld, now %ld,%ld)", x, y, sp.x, sp.y, pt.x, pt.y);
-            }
-            else if (cmd == "key" || cmd == "keyup") {   // key <vk hex>: press and hold, keyup <vk hex>: release
-                int vk = 0; ss >> std::hex >> vk >> std::dec;
-                INPUT in{}; in.type = INPUT_KEYBOARD;
-                in.ki.wVk = (WORD)vk; in.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
-                if (cmd == "keyup") in.ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(1, &in, sizeof(INPUT));
-                Log("bot: %s %02X", cmd.c_str(), vk);
-            } else {
-                INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = cmd == "mdown" ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-                SendInput(1, &in, sizeof(in)); Log("bot: %s", cmd.c_str());
-            }
+            if (cmd == "mouse") { int x = 0, y = 0; ss >> x >> y; MoveMouse(x, y); }      // mouse <x> <y>
+            else if (cmd == "key" || cmd == "keyup") { int vk = 0; ss >> std::hex >> vk >> std::dec; SendKey(vk, cmd == "key"); }   // press and hold / release
+            else MouseButton(cmd == "mdown");
+            Log("bot: %s", line.c_str());
             continue;
         }
         // test helpers for controllers that are not in the first XInput slot: padslot <0-3> moves the first pad (real or
         // scripted) there, padfirst <0|1> makes the mod listen to the first slot only, as 1.1 did
         else if (cmd == "padslot") { unsigned v = 0; ss >> v; ibuf::SetTestSlot(v); Log("bot: first pad now in XInput slot %u", v < 4 ? v : 0); continue; }
+        else if (cmd == "padbuffer") { int v = 0; ss >> v; ibuf::SetBotBuffer(v != 0); Log("bot: scripted presses %s the extended buffer", v ? "go through" : "skip"); continue; }
         else if (cmd == "padfirst") { int v = 0; ss >> v; ibuf::SetTestFirstSlotOnly(v != 0); Log("bot: menus listen to %s", v ? "the first slot only" : "all slots"); continue; }
         else if (cmd == "labtoggle") { UiToggleLabScreen(); continue; }   // test helper: what F2 does when the pause-menu row is unavailable
         else if (cmd == "revdbg") { int a = 0; ss >> a; revn::DebugLog(a); continue; }   // test helper
         else if (cmd == "pinfo") { unsigned o = 0, v = 0; ss >> std::hex >> o >> std::dec >> v; revn::DebugSet(o, v); continue; }   // test helper: pinfo <offset hex> <byte>
-        else if (cmd == "panelstyle") { int v = 0; ss >> v; g_ui.panelStyle = v < 0 || v > 2 ? 0 : v; continue; }   // test helper: 0 game, 1 advanced, 2 classic
+        else if (cmd == "panelstyle") { int v = 0; ss >> v; g_ui.panelStyle = v < 0 || v > 3 ? 0 : v; continue; }   // test helper: 0 game, 1 advanced, 2 classic, 3 HUD
+        else if (cmd == "hittext") { int v = 0; ss >> v; g_ui.hitText = v != 0; continue; }   // test helper
         else if (cmd == "panelview") { int v = 0; ss >> v; g_ui.panelView = v; continue; }   // test helper: 0 P1, 1 P2, 2 both
         else if (cmd == "loclog") { int v = 0; ss >> v; ij2::LocLog(v); continue; }            // log the next N text lookups
         else if (cmd == "find") { st.k = Step::Find; std::getline(ss, st.text); }   // find i32|f32|i16|i8 v1 v2 ... : scan memory for the sequence
@@ -287,6 +306,16 @@ void PollCommandFile(const std::string& dir) {
         pid == GetCurrentProcessId() ? "focused" : "NOT focused (the game ignores pad input while in the background)");
 }
 
+// a line in the log, with where the fighters stand along the screen (P1, P2; to the right is more)
+static void LogMark(const std::string& text) {
+    const ij2::Snapshot sn = ij2::GetSnapshot();
+    char at[64] = "";
+    if (sn.p[0].valid && sn.p[1].valid && sn.camValid) {
+        const float yaw = sn.camRot.yaw * (6.2831853f / 65536.f), rx = -sinf(yaw), ry = cosf(yaw);
+        snprintf(at, sizeof(at), " (P1 %.0f, P2 %.0f)", sn.p[0].pos.x * rx + sn.p[0].pos.y * ry, sn.p[1].pos.x * rx + sn.p[1].pos.y * ry);
+    }
+    Log("mark:%s%s", text.c_str(), at);
+}
 static uint16_t DirBits(int d) {
     // numpad relative to facing -> d-pad
     bool up = d >= 7, down = d <= 3;
@@ -410,10 +439,17 @@ void OnRenderFrame() {
     ULONGLONG now = GetTickCount64();
     while (!g_steps.empty()) {
         Step& s = g_steps.front();
-        bool rt = s.k == Step::RPad || s.k == Step::RWait || s.k == Step::Dump || s.k == Step::Mark || s.k == Step::Shot || s.k == Step::Reload || s.k == Step::Find || s.k == Step::Peek || s.k == Step::Poke ||
+        bool rt = s.k == Step::QL || s.k == Step::DRec || s.k == Step::Freeze || s.k == Step::RPad || s.k == Step::RWait || s.k == Step::RKey || s.k == Step::RClick || s.k == Step::Dump || s.k == Step::Mark || s.k == Step::Shot || s.k == Step::Reload || s.k == Step::Find || s.k == Step::Peek || s.k == Step::Poke ||
                   s.k == Step::Sweep || s.k == Step::Require || s.k == Step::Scan;
         if (!rt || (g_stepStarted && !g_rtStarted)) return;   // a frame-based step is running
-        if (s.k == Step::Mark) { Log("mark:%s", s.text.c_str()); g_steps.pop_front(); continue; }
+        if (s.k == Step::Mark) { LogMark(s.text); g_steps.pop_front(); continue; }
+        if (s.k == Step::Freeze) { ij2::SetFrozen(atoi(s.text.c_str()) != 0); g_steps.pop_front(); continue; }
+        if (s.k == Step::QL) {
+            std::istringstream a(s.text); ql::Request r; a >> r.stage >> r.p1 >> r.p2;
+            for (std::string* x : {&r.stage, &r.p1, &r.p2}) if (*x == "-") x->clear();
+            Log("bot: ql %s", ql::Start(r) ? "started" : "not possible now"); g_steps.pop_front(); continue;
+        }
+        if (s.k == Step::DRec) { drec::Command(s.text); g_steps.pop_front(); continue; }
         if (s.k == Step::Shot) { shot::Request(s.text == "menus"); g_steps.pop_front(); continue; }
         if (s.k == Step::Reload) { g_reloadRequested = true; g_steps.clear(); break; }
         if (s.k == Step::Dump) { DumpMemory(s.text); g_steps.pop_front(); continue; }
@@ -470,10 +506,19 @@ void OnRenderFrame() {
             Log("bot: peek %llX %zu bytes -> %zu read", (unsigned long long)addr, n, (size_t)got);
             g_steps.pop_front(); continue;
         }
-        if (!g_rtStarted) { g_rtStarted = true; g_stepStarted = true; g_rtEnd = now + (ULONGLONG)s.frames; }
+        static bool pressed = false;
+        if (!g_rtStarted) {
+            g_rtStarted = true; g_stepStarted = true; g_rtEnd = now + (ULONGLONG)s.frames;
+            pressed = false;
+            if (s.k == Step::RKey) pressed = SendKey(s.dir, true);
+            if (s.k == Step::RClick) { int x = 0, y = 0; char c = 0; std::istringstream v(s.text); v >> x >> y >> c; pressed = MoveMouse(x, y) && c != '-'; if (pressed) { g_rtEnd += 120; Sleep(1); } g_clickAt = pressed ? now + 120 : 0; }
+        }
+        if (s.k == Step::RClick && g_clickAt && now >= g_clickAt) { g_clickAt = 0; MouseButton(true); }   // the game sees the pointer arrive first
         g_out = s.k == Step::RPad ? (uint16_t)(DirBits(s.dir) | s.buttons) : 0;
         if (now < g_rtEnd) return;
         g_out = 0;
+        if (pressed && s.k == Step::RKey) SendKey(s.dir, false);
+        if (pressed && s.k == Step::RClick) MouseButton(false);
         g_steps.pop_front();
         g_rtStarted = false; g_stepStarted = false;
     }
@@ -527,7 +572,7 @@ void OnSimFrame(const ij2::Snapshot& sn) {
     std::lock_guard<std::mutex> l(g_mtx);
     RecFrame(sn);
     GeoFrame(sn);
-    if (!g_steps.empty() && (g_steps.front().k == Step::RPad || g_steps.front().k == Step::RWait)) return;
+    if (!g_steps.empty() && (g_steps.front().k == Step::RPad || g_steps.front().k == Step::RWait || g_steps.front().k == Step::RKey || g_steps.front().k == Step::RClick)) return;
     if (sn.p[0].valid && sn.p[1].valid && sn.camValid) {
         // camera right vector (UE3 yaw, 65536 = 360 deg); P1 faces right if P2 is to the right on screen
         float yaw = sn.camRot.yaw * (6.2831853f / 65536.f);
@@ -541,7 +586,7 @@ void OnSimFrame(const ij2::Snapshot& sn) {
             g_stepStarted = true;
             g_left = s.frames;
             g_freeRun = 0;
-            if (s.k == Step::Mark) { Log("mark:%s", s.text.c_str()); g_steps.pop_front(); g_stepStarted = false; continue; }
+            if (s.k == Step::Mark) { LogMark(s.text); g_steps.pop_front(); g_stepStarted = false; continue; }
             if (s.k == Step::Shot) { shot::Request(s.text == "menus"); g_steps.pop_front(); g_stepStarted = false; continue; }
             if (s.k == Step::PtrScan) {
                 std::stringstream ps(s.text);

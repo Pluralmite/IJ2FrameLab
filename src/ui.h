@@ -1,6 +1,7 @@
 #pragma once
 struct UiState {
-    int panelStyle = 0;          // frame data panel: 0 = game-styled, 1 = advanced (both players, finer detail), 2 = classic plain ImGui
+    int panelStyle = 0;          // frame data panel: 0 = game-styled, 1 = advanced (both players, finer detail), 2 = classic plain ImGui, 3 = built into the fight HUD
+    bool hitText = false;        // the advantage in the game's own hit text ("64.53  MID  +17")
     float hudScale = 1.f;
     int panelView = 0;           // whose numbers the frame data panel shows: 0 = P1, 1 = P2, 2 = both
     bool menuOpen = false;       // advanced settings window (ImGui)
@@ -36,6 +37,7 @@ struct ImFont;
 extern ImFont* g_hudFont;
 extern ImFont* g_uiFont;     // game-like sans (Bahnschrift) for labels / menu
 extern ImFont* g_valueFont;  // large numbers
+extern ImFont* g_bigFont;    // the largest size: capitals and digits only
 extern ImFont* g_menuFont;   // FRAME LAB menu items (game pause-menu size)
 bool UiCapturesInput();
 

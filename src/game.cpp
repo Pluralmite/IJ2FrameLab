@@ -191,7 +191,6 @@ std::map<uint64_t, int> g_minGround;   // per (character, move id, pre-ground hi
 static uint32_t g_charKey[2] = {0, 0};
 static std::map<uint64_t, MoveStats> g_clean;          // (charKey << 32 | moveId) -> clean whiff/block stats
 static std::string CachePath() { return g_cfg.baseDir + "IJ2FrameLab_movecache.txt"; }
-static std::map<uint32_t, std::map<std::string, int>> g_prefixVotes;   // character key -> prefix -> votes
 static void CacheLoad() {
     static bool loaded = false;
     if (loaded) return;
@@ -204,7 +203,6 @@ static void CacheLoad() {
     while (fscanf(f, " %c %llx %d %d %d %d %d", &t, &k, &a, &b, &c, &d, &e) >= 3) {
         if (t == 'D') { MoveStats m; m.valid = true; m.startup = a; m.active = b; m.recovery = c; m.total = d; g_clean[k] = m; }
         else if (t == 'G') { g_minGround[k] = a; }
-        else if (t == 'P') { char pre[32] = {}; int ch2; (void)ch2; if (fscanf(f, " %31s", pre) == 1) g_prefixVotes[(uint32_t)k][pre] += 1000; }
         int ch; while ((ch = fgetc(f)) != EOF && ch != '\n') {}
     }
     fclose(f);
@@ -274,8 +272,9 @@ static void ReportEpisode(int df) {
     // only the result of the latest interaction is shown: a blocked one clears the hit value and vice versa
     if (blocked) { A.blockAdv = adv; A.blockValid = true; A.hitValid = false; }
     else { A.hitAdv = adv; A.hitValid = true; A.hitKD = E.kd; A.kdDelay = delay; A.blockValid = false; }
-    g_game.advValid = true;
-    g_game.advantageP1 = at == 0 ? adv : -adv;
+    g_game.adv.attacker = at; g_game.adv.value = adv; g_game.adv.blocked = blocked; g_game.adv.kd = E.kd;
+    g_game.adv.attackerFree = E.attackerFree; g_game.adv.frame = g_game.logicalFrame;
+    g_game.adv.seq++;
     Log("adv: P%d %s%s%s %+d (delay %d, grounded %d, preground %d, attacker free @%llu, defender free @%llu, wake @%llu)%s", at + 1,
         blocked ? "BLOCK" : "HIT", E.kd ? " KD" : "", E.cinematic ? " CINEMATIC" : "", adv, delay, E.grounded, E.preGround, (unsigned long long)E.attackerFree,
         (unsigned long long)E.freeAt, (unsigned long long)E.wakeStart, A.canceled ? " canceled" : "");
@@ -315,6 +314,13 @@ static void FinishEpisode(int df) {
     g_game.meter[1 - df].liveCell = -1;
 }
 
+// The fighter cannot act because of the opponent. FState::Hitstun also stands for "busy with something else": a defender who
+// walks, dashes or jumps the moment the stun ends is free, however long that takes.
+static bool Stunned(const PlayerSample& s) {
+    if (s.fstate == FState::Blockstun) return true;
+    return s.fstate == FState::Hitstun && (s.state == 0 || fc::Reacting((uint32_t)s.state));
+}
+
 static void UpdateAdvantage() {
     if (!g_game.p[0].valid || !g_game.p[1].valid) return;
     uint64_t now = g_game.logicalFrame;
@@ -323,7 +329,7 @@ static void UpdateAdvantage() {
         Episode& E = g_ep[df];
         const PlayerSample& D = g_game.p[df];
         PlayerMeter& A = g_game.meter[at];
-        bool dStunned = D.fstate == FState::Hitstun || D.fstate == FState::Blockstun;
+        bool dStunned = Stunned(D);
         bool aFree = A.wasActionable;
 
         if (!E.active) {
@@ -355,7 +361,7 @@ static void UpdateAdvantage() {
             }
         }
         if (D.fstate == FState::Blockstun) E.blocked = true;
-        bool grounded = (D.state & 0x8) && (D.state & 0x4);
+        bool grounded = fc::OnGround((uint32_t)D.state);
         if ((D.state & 0x10000) || (g_game.p[at].state & 0x10000)) E.cinematic = true;
         if (grounded) { E.kd = true; E.grounded++; E.wakeStart = 0; }
         else if (!E.kd && dStunned) E.preGround++;
@@ -387,6 +393,19 @@ static void UpdateAdvantage() {
         if (E.reported && E.kd && E.wakeStart) {
             FState af = g_game.p[at].fstate;
             if (af == FState::Startup || af == FState::Active) { FinishEpisode(df); g_needContact[df] = true; continue; }
+        }
+        // the defender was free first and hit the attacker, who was still recovering: a punish. When the attacker would have been
+        // free is not known (what comes now is the punish's own stun), so there is no advantage to report
+        if (!E.reported && !E.attackerFreeKnown && E.freePending && Stunned(g_game.p[at])) {
+            A.gaps = E.gaps; A.gapsBlocked = E.blocked;
+            A.hitValid = A.blockValid = A.cancelValid = A.cancelUnknown = false;
+            A.liveCell = -1;
+            A.attacked = A.canceled = false;
+            A.firstMoveId = -1;
+            A.firstMove = MoveStats();
+            E.active = false;
+            Log("adv: P%d punished after %s, free frames of P%d before it: %d", at + 1, E.blocked ? "BLOCK" : "HIT", df + 1, (int)(now - E.freeAt));
+            continue;
         }
         if (dStunned) {
             if (E.freePending && E.freeRun > 0) E.gaps.push_back(E.freeRun);   // defender was free, then got hit / blocked again
@@ -438,187 +457,36 @@ static int g_prevMelee[2] = {-1, -1};
 static uintptr_t g_prevMeleePtr[2] = {0, 0};
 static uint64_t g_lastIJ2Tick = 0;
 
-// ---- official move-list data -------------------------------------------------------------------------
-// Normal attacks have move ids (button group << 16) | slot; group 0xF/0x10/0x11/0x12 = buttons 1-4 and the
-// slot picks the direction variant. Names in the game's table: <CHAR>_ATTACK<button><AWAY|TOWARDS|DOWN|UP>.
+// ---- the game's move list -----------------------------------------------------------------------------
+// Which move it is comes from the game's own ids (movename, ij2::PlayerSnap::move). The numbers of the list are shown only for
+// the entry of that very move; nothing is looked for by start-up or by the buttons pressed.
 static std::map<std::string, movelist::Entry> g_table;
 static int g_tableGen = -1;
-static std::string PrefixOf(const std::string& n) {
-    size_t p = n.find('_');
-    return p == std::string::npos ? std::string() : n.substr(0, p);
-}
-static const char* kSlotWord[] = {"", "TOWARDS", "AWAY", "UP", "DOWN"};   // slot 4 = down (d1 = 0xF0004)
-static std::string BestPrefix(uint32_t ck) {
-    auto it = g_prefixVotes.find(ck);
-    if (it == g_prefixVotes.end()) return "";
-    std::string best; int bv = 0;
-    for (auto& kv : it->second) if (kv.second > bv) { bv = kv.second; best = kv.first; }
-    return best;
-}
-static bool g_relaxed[2];           // multi-hit move: only the first hit's numbers are in the move list
-static bool AirName(const std::string& n) { return n.find("AIR") != std::string::npos; }
-static std::string g_specName[2];   // the game's own name of the special in progress (ST_LogKick ...)
-static void ResolveOfficial(int idx, MoveStats& ms, int moveId, bool hit, bool vote = true) {
-    ms.off = false;
+static const movelist::Entry* ListEntry(const mvn::Move& mv) {   // nullptr = none, or it has no numbers to show
     if (movelist::Generation() != g_tableGen) { g_table = movelist::Table(); g_tableGen = movelist::Generation(); }
-    if (g_table.empty() || !ms.valid) return;
-    uint32_t ck = g_charKey[idx];
-    if (moveId == -1) {
-        // special moves (no move id): the character's special-move entries, matched on start-up, then (on a
-        // whiff, when the whole move was seen) active / recovery; meter-burn versions lose ties
-        // exact: the game tells us which special it is
-        const std::string& gn = g_specName[idx];
-        if (!gn.empty()) {
-            auto it = g_table.find(gn);
-            std::string gp = PrefixOf(gn);
-            if (vote && !gp.empty()) g_prefixVotes[ck][gp] += 5;
-            if (it != g_table.end()) {
-                const movelist::Entry& e = it->second;
-                ms.off = true;
-                ms.offName = gn.substr(gp.size() + 1);
-                ms.offType = e.type; ms.offStartup = e.startup; ms.offActive = e.active; ms.offRecovery = e.recovery;
-                ms.offBlock = e.blockAdv; ms.offHit = e.hitAdv; ms.offCancel = e.cancel;
-                ms.offMismatch = std::abs(ms.startup - 1 - e.startup) > 1;
-                return;
-            }
-        }
-        std::string pre = BestPrefix(ck);
-        if (pre.empty()) return;
-        int measS = ms.startup - 1;
-        const movelist::Entry* best = nullptr;
-        int bestScore = 1 << 30;
-        for (auto& kv : g_table) {
-            const movelist::Entry& e = kv.second;
-            if (e.category != 2 || e.active <= 0 || PrefixOf(kv.first) != pre) continue;
-            int ds = std::abs(e.startup - measS);
-            if (ds > 1) continue;
-            int score = ds * 100;
-            if (!hit && !ms.chained) score += std::abs(e.active - ms.active) * 4 + std::min(20, std::abs(e.recovery - (ms.recovery + 1)));
-            bool mb = kv.first.size() > 2 && kv.first.find("MB") != std::string::npos;
-            score = score * 2 + (mb ? 1 : 0);
-            if (score < bestScore) { bestScore = score; best = &e; }
-        }
-        if (!best) return;
-        ms.off = true;
-        ms.offName = best->name.substr(pre.size() + 1);
-        ms.offType = best->type; ms.offStartup = best->startup; ms.offActive = best->active; ms.offRecovery = best->recovery;
-        ms.offBlock = best->blockAdv; ms.offHit = best->hitAdv; ms.offCancel = best->cancel;
-        ms.offMismatch = std::abs(measS - best->startup) > 1;
-        return;
-    }
-    int group = (moveId >> 16) & 0xFFFF, slot = moveId & 0xFFFF;
-    int button = (group >= 0xF && group <= 0x12) ? group - 0xE : 0;
-    int measS = ms.startup - 1;
-    // 1) normals: exact name from the id; also learn which name prefix belongs to this character
-    if (button && slot < 5) {
-        std::string tail = std::string("_ATTACK") + char('0' + button) + kSlotWord[slot];
-        // vote only when the move points at a single character: normals that share a startup between the
-        // loaded characters (Hellboy f2 = Green Arrow f2 = 13f) would otherwise hand out the wrong prefix
-        std::vector<std::string> pres;
-        for (auto& kv : g_table) {
-            const std::string& n = kv.first;
-            if (n.size() > tail.size() && n.compare(n.size() - tail.size(), tail.size(), tail) == 0 &&
-                n.find('_') == n.size() - tail.size() && std::abs(kv.second.startup - measS) <= 1 && vote)
-                pres.push_back(PrefixOf(n));
-        }
-        uint32_t ok2 = g_charKey[idx ^ 1];
-        if (pres.size() > 1 && ok2 && ok2 != ck) {   // the other player's (established) character is not this one
-            std::string op = BestPrefix(ok2);
-            if (!op.empty() && g_prefixVotes[ok2][op] >= 3) pres.erase(std::remove(pres.begin(), pres.end(), op), pres.end());
-        }
-        if (pres.size() == 1) g_prefixVotes[ck][pres[0]]++;
-    }
-    std::string pre = BestPrefix(ck);
-    {
-        static std::string loggedPre[2];
-        static std::map<uint32_t, std::string> saved;
-        if (pre != loggedPre[idx]) { loggedPre[idx] = pre; Log("movelist: P%d character prefix %s", idx + 1, pre.c_str()); }
-        if (!pre.empty() && saved[ck] != pre && g_prefixVotes[ck][pre] >= 3) {
-            saved[ck] = pre;
-            FILE* f = fopen(CachePath().c_str(), "a");
-            if (f) { fprintf(f, "P %x 0 0 0 0 0 %s\n", ck, pre.c_str()); fclose(f); }
-        }
-    }
-    const movelist::Entry* e = nullptr;
-    if (!pre.empty() && button && slot < 5) {
-        auto it = g_table.find(pre + "_ATTACK" + char('0' + button) + kSlotWord[slot]);
-        if (it != g_table.end()) e = &it->second;
-    }
-    // 2) strings / anything else: unique match on startup (+ active when not cut short by a hit) within the
-    //    character's entries whose last button is the same button
-    if (!e && !pre.empty()) {
-        const movelist::Entry* cand = nullptr;
-        int n = 0;
-        for (auto& kv : g_table) {
-            const std::string& nm = kv.first;
-            if (kv.second.category != 1) continue;   // specials are matched separately
-            if (PrefixOf(nm) != pre) continue;
-            if (kv.second.startup != measS) continue;
-            if (!hit && kv.second.active != ms.active) continue;
-            if (button) {
-                char last = 0;
-                for (char c : nm) if (c >= '1' && c <= '4') last = c;
-                if (last && last != char('0' + button)) continue;
-            }
-            cand = &kv.second; ++n;
-        }
-        if (n == 1) e = cand;
-    }
+    if (mv.entry.empty()) return nullptr;
+    auto it = g_table.find(mv.entry);
+    return it != g_table.end() && it->second.numbers ? &it->second : nullptr;
+}
+static bool AirName(const std::string& n) { return n.find("AIR") != std::string::npos; }
+static int WindowEnd(const mvn::Move& mv) {   // of a normal / string hit: frames until its active window is over, -1 = not known
+    const movelist::Entry* e = mv.special ? nullptr : ListEntry(mv);
+    return e ? e->startup + e->active : -1;
+}
+// multi: only the first hit's numbers are in the list. cut: the move connected or was cancelled, so it was not seen in full
+static void ApplyList(MoveStats& ms, const mvn::Move& mv, bool multi, bool hit) {
+    ms.name = mv.name;
+    ms.off = false;
+    const movelist::Entry* e = ms.valid ? ListEntry(mv) : nullptr;
     if (!e) return;
     ms.off = true;
-    ms.offName = e->name.substr(pre.size() + 1);
+    ms.offName = e->name;
     ms.offType = e->type; ms.offStartup = e->startup; ms.offActive = e->active; ms.offRecovery = e->recovery;
     ms.offBlock = e->blockAdv; ms.offHit = e->hitAdv; ms.offCancel = e->cancel;
-    // air attacks end when the fighter lands, multi-hit moves list only their first hit: compare start-up only
-    bool lax = g_relaxed[idx] || AirName(e->name);
-    ms.offMismatch = std::abs(measS - e->startup) > 1 || (!lax && !hit && !ms.fromCache && (ms.active != e->active || std::abs(ms.recovery + 1 - e->recovery) > 1));
+    // specials, air attacks (they end on landing) and moves of several hits: compare the start-up only
+    const bool lax = mv.special || multi || AirName(e->name) || hit || ms.fromCache;
+    ms.offMismatch = std::abs(ms.startup - 1 - e->startup) > 1 || (!lax && (ms.active != e->active || (!ms.chained && std::abs(ms.recovery + 1 - e->recovery) > 1)));
 }
-
-// Identify a hit as early as possible so its official active window can separate it from the next string hit.
-static const movelist::Entry* FindEntry(const std::string& full) {
-    auto it = g_table.find(full);
-    return it == g_table.end() ? nullptr : &it->second;
-}
-static std::string NormalName(int idx, int moveId) {
-    CacheLoad();
-    int group = (moveId >> 16) & 0xFFFF, slot = moveId & 0xFFFF;
-    int button = (group >= 0xF && group <= 0x12) ? group - 0xE : 0;
-    std::string pre = BestPrefix(g_charKey[idx]);
-    if (!button || slot >= 5 || pre.empty()) return "";
-    std::string n = pre + "_ATTACK" + char('0' + button) + kSlotWord[slot];
-    return FindEntry(n) ? n : "";
-}
-// a follow-up hit of a string: <previous>_<button><dir>, chosen by its measured startup; ties broken by the
-// button last pressed on the pad (X=1 Y=2 A=3 B=4) and, at the end of the hit, by active / recovery
-static std::vector<std::string> FollowUps(const std::string& prev, int measStartup) {
-    std::vector<std::string> out;
-    if (prev.empty()) return out;
-    for (auto& kv : g_table) {
-        const std::string& n = kv.first;
-        if (kv.second.category != 1) continue;
-        if (n.size() <= prev.size() + 1 || n.compare(0, prev.size() + 1, prev + "_") != 0) continue;
-        if (n.find('_', prev.size() + 1) != std::string::npos) continue;   // direct follow-up only
-        if (std::abs(kv.second.startup - measStartup) <= 1) out.push_back(n);
-    }
-    return out;
-}
-static std::string FollowUpName(const std::string& prev, int measStartup, uint32_t pressNo) {
-    std::vector<std::string> c = FollowUps(prev, measStartup);
-    if (c.size() <= 1) return c.empty() ? "" : c[0];
-    uint16_t b = 0, d = 0;
-    if (!ibuf::GetPress(pressNo, b, d)) ibuf::LastPress(b, d);
-    char digit = (b & XINPUT_GAMEPAD_X) ? '1' : (b & XINPUT_GAMEPAD_Y) ? '2' : (b & XINPUT_GAMEPAD_A) ? '3' : (b & XINPUT_GAMEPAD_B) ? '4' : 0;
-    bool down = d & XINPUT_GAMEPAD_DPAD_DOWN, up = d & XINPUT_GAMEPAD_DPAD_UP;
-    for (auto& n : c) {
-        std::string tok = n.substr(prev.size() + 1);
-        if (tok.empty() || tok[0] != digit) continue;
-        bool tDown = tok.find("DOWN") != std::string::npos, tUp = tok.find("UP") != std::string::npos;
-        if (tDown == down && tUp == up) return n;
-    }
-    for (auto& n : c) if (n.size() > prev.size() + 1 && n[prev.size() + 1] == digit) return n;
-    return c[0];
-}
-
 
 // Store the stats of the move that just ended (or was chained / canceled into the next one).
 static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
@@ -638,8 +506,8 @@ static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
     // Kept per character and saved to disk, so a move only has to be seen clean once - ever.
     CacheLoad();
     uint64_t ck = ((uint64_t)g_charKey[idx] << 32) | (uint32_t)m.moveId;
-    if (!m.segName.empty() || !m.prevSegName.empty() || chained) {
-        // identified string hits / chained hits: never substitute (all hits of a string share one move id)
+    if (!m.stretch.move.entry.empty() || m.segIndex > 0 || chained) {
+        // moves the list has, string hits, chained hits: never substitute (all hits of a string share one move id)
     } else if (!m.hitThisMove && m.last.valid && m.moveId != -1 && g_charKey[idx]) {
         auto it = g_clean.find(ck);
         bool changed = it == g_clean.end() || it->second.startup != m.last.startup || it->second.active != m.last.active ||
@@ -656,45 +524,18 @@ static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
     if (exactKnown && wasHit && !m.last.fromCache && m.last.valid && m.clockActive > m.last.active) m.last.active = m.clockActive;
     // whiff: the full active window. On contact: the full window plus which of its frames connected.
     if (wasHit && m.last.valid && !m.multiHit && rawActive >= 1) m.last.hitOn = rawActive > m.last.active ? m.last.active : rawActive;
-    g_relaxed[idx] = m.multiHit;
     m.hitThisMove = false;
     m.noHitbox = !m.last.valid;
-    ResolveOfficial(idx, m.last, m.moveId, wasHit);
-    if (m.moveId == -1) m.segName.clear();
-    if (!m.segName.empty() && !m.prevSegName.empty() && !wasHit && m.last.valid) {
-        std::vector<std::string> c = FollowUps(m.prevSegName, m.last.startup - 1);
-        int bestD = 1 << 30;
-        std::string best = m.segName;
-        for (auto& n : c) {
-            const movelist::Entry* e = FindEntry(n);
-            int d = std::abs(e->active - m.last.active) * 4 + (chained ? 0 : std::abs(e->recovery - (m.last.recovery + 1)));
-            if (d < bestD) { bestD = d; best = n; }
-        }
-        m.segName = best;
-    }
-    if (!m.segName.empty()) {
-        if (const movelist::Entry* e = FindEntry(m.segName)) {
-            std::string pre = BestPrefix(g_charKey[idx]);
-            MoveStats& ms = m.last;
-            ms.off = true;
-            ms.offName = m.segName.size() > pre.size() + 1 ? m.segName.substr(pre.size() + 1) : m.segName;
-            ms.offType = e->type; ms.offStartup = e->startup; ms.offActive = e->active; ms.offRecovery = e->recovery;
-            ms.offBlock = e->blockAdv; ms.offHit = e->hitAdv; ms.offCancel = e->cancel;
-            int measS = ms.startup - 1;
-            bool lax = m.multiHit || AirName(e->name);
-            ms.offMismatch = std::abs(measS - e->startup) > 1 || (!lax && !wasHit && !ms.fromCache && (ms.active != e->active ||
-                             (!chained && std::abs(ms.recovery + 1 - e->recovery) > 1)));
-        }
-    }
+    ApplyList(m.last, m.stretch.move, m.multiHit, wasHit);
     // On contact an attack without a clock window (weapon / projectile objects) is consumed, so its full window cannot be
     // measured on that attempt: use the game's own move-list value for the total. The connecting frame stays measured.
     if (wasHit && m.last.valid && !m.multiHit && !exactKnown && !m.last.fromCache && m.last.off && m.last.offActive > m.last.active)
         m.last.active = m.last.offActive;
-    m.prevSegName = m.segName;
-    NameSeg(m, m.last.off ? movelist::Notation(m.last.offName) : g_specName[idx]);
-    char offs[160] = "";
+    NameSeg(m, m.last.name);
+    char offs[260] = "";
+    snprintf(offs, sizeof(offs), " = %s", m.last.name.empty() ? "?" : m.last.name.c_str());
     if (m.last.off)
-        snprintf(offs, sizeof(offs), " | list %s %d/%d/%d blk %d hit %d cancel %d%s", m.last.offName.c_str(), m.last.offStartup, m.last.offActive,
+        snprintf(offs + strlen(offs), sizeof(offs) - strlen(offs), " | list %s %d/%d/%d blk %d hit %d cancel %d%s", m.last.offName.c_str(), m.last.offStartup, m.last.offActive,
                  m.last.offRecovery, m.last.offBlock, m.last.offHit, m.last.offCancel, m.last.offMismatch ? " MISMATCH" : "");
     char clk[96] = "";
     if (m.last.hitOn) { size_t n = strlen(offs); snprintf(offs + n, sizeof(offs) - n, " hiton %d", m.last.hitOn); }
@@ -706,6 +547,7 @@ static void FinalizeMove(int idx, PlayerMeter& m, bool chained) {
 }
 
 static uint64_t g_traceTick = 0;   // frame counter of the tick being classified (diagnostics)
+static bool OtherHit(int idx) { const PlayerSample& o = g_game.p[1 - idx]; return o.fstate == FState::Hitstun && Stunned(o); }
 static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
     PlayerSample& s = g_game.p[idx];
     s = PlayerSample();
@@ -784,18 +626,14 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
             m.prevSpec = m.segSpec; m.prevSpecStart = m.segSpecStart; m.prevSpecEnd = m.segSpecEnd;
             m.clockReset = false; m.multiHit = false; m.segSpec = 0; m.clockActive = 0; m.clockCounted = -1.f; m.clockClosed = false; m.clockT0 = ps.animT; m.clkTrace.clear();
             m.moveId = ps.moveId;
-            m.segName.clear();
+            m.stretch.Next();
             m.segWindowEnd = -1;
             m.sinceActive = 0;
             m.segIndex++;
             if (newMove) {
-                // a fresh move, not the next hit of the same string: identify it from its own id
-                m.prevSegName.clear();
+                // a fresh move, not the next hit of the same string
                 m.pressAtStart = ibuf::PressSeq();
                 m.segIndex = 0;
-                m.segName = NormalName(idx, ps.moveId);
-                const movelist::Entry* e = m.segName.empty() ? nullptr : FindEntry(m.segName);
-                m.segWindowEnd = e ? e->startup + e->active : -1;
             }
         }
     }
@@ -805,7 +643,7 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
     if (beingHit && m.inMove) {
         m.inMove = false;
         FinalizeMove(idx, m, false);
-        m.segName.clear();
+        m.stretch.Begin();
         m.segWindowEnd = -1;
     }
     FState f;
@@ -823,8 +661,6 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
     s.attackActive = f == FState::Active;
 
     bool attacking = f == FState::Startup || f == FState::Active || f == FState::Recovery;
-    if (attacking && (!m.inMove || ps.moveId != -1)) g_specName[idx].clear();
-    if (attacking && ps.moveId == -1 && !ps.moveName.empty()) g_specName[idx] = ps.moveName;   // latest (MB versions switch name)
     if (attacking) {
         if (!m.inMove) {
             m.inMove = true; m.seenActive = false; m.hitThisMove = false; m.contactThisMove = false;
@@ -837,13 +673,14 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
             MarkMoveStart(m, 0, false);
             if (g_cfg.verboseLog) Log("mstart: P%d @%llu", idx + 1, (unsigned long long)g_game.logicalFrame);   // with "mfree" / "defender free @": how late a move started
             m.sinceActive = 0;
-            m.prevSegName.clear();
             m.pressAtStart = ibuf::PressSeq();
             m.segIndex = 0;
-            if (movelist::Generation() != g_tableGen) { g_table = movelist::Table(); g_tableGen = movelist::Generation(); }
-            m.segName = NormalName(idx, ps.moveId);
-            const movelist::Entry* e = m.segName.empty() ? nullptr : FindEntry(m.segName);
-            m.segWindowEnd = e ? e->startup + e->active : -1;
+            m.stretch.Begin();
+            m.segWindowEnd = -1;
+        }
+        if (attackFlag && !m.seenActive) {   // (a projectile that is still out while its owner is free says nothing about a move)
+            m.stretch.Frame(false, ps.move);
+            m.segWindowEnd = WindowEnd(m.stretch.move);
         }
         m.moveFrames++;
         if (m.clkTrace.size() < 700) { char tb[24]; snprintf(tb, sizeof(tb), "%.2f%c ", ps.animT, f == FState::Active ? 'A' : f == FState::Startup ? 's' : 'r'); m.clkTrace += tb; }
@@ -863,48 +700,29 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
             if (!m.seenActive) {
                 m.startupFrames = m.moveFrames;
                 m.firstActive = m.moveFrames;
-                if (m.segName.empty() && !m.prevSegName.empty() && ps.moveId != -1) {   // string follow-up (specials have id -1)
-                    m.segName = FollowUpName(m.prevSegName, m.startupFrames - 1, m.pressAtStart + (uint32_t)m.segIndex);
-                    const movelist::Entry* e = m.segName.empty() ? nullptr : FindEntry(m.segName);
-                    m.segWindowEnd = e ? e->startup + e->active : -1;
-                }
+                if (attackFlag) m.moveId = ps.moveId;   // what came out, if something else was cancelled into it
                 // show the official data right away instead of when the move has fully recovered
                 m.cur = MoveStats();
                 m.cur.valid = true;
                 m.cur.startup = m.startupFrames;
-                const movelist::Entry* ce = m.segName.empty() ? nullptr : FindEntry(m.segName);
-                std::string cpre = BestPrefix(g_charKey[idx]);
-                if (ce) {
-                    m.cur.off = true;
-                    m.cur.offName = m.segName.size() > cpre.size() + 1 ? m.segName.substr(cpre.size() + 1) : m.segName;
-                    m.cur.offType = ce->type; m.cur.offStartup = ce->startup; m.cur.offActive = ce->active; m.cur.offRecovery = ce->recovery;
-                    m.cur.offBlock = ce->blockAdv; m.cur.offHit = ce->hitAdv; m.cur.offCancel = ce->cancel;
-                } else {
-                    // first hit of a move: may also teach the character prefix, so the rest of a string can follow it
-                    ResolveOfficial(idx, m.cur, ps.moveId, true, m.segIndex == 0);
-                    if (m.segIndex == 0 && m.segName.empty() && ps.moveId != -1) {
-                        m.segName = NormalName(idx, ps.moveId);
-                        const movelist::Entry* e = m.segName.empty() ? nullptr : FindEntry(m.segName);
-                        if (e) m.segWindowEnd = e->startup + e->active;
-                    }
-                }
-                if (m.cur.off) NameSeg(m, movelist::Notation(m.cur.offName));
+                ApplyList(m.cur, m.stretch.move, false, true);
+                NameSeg(m, m.cur.name);
             }
             m.seenActive = true;
             m.activeFrames++;
             m.lastActive = m.moveFrames;
             m.sinceActive = 0;
             if (ps.contactNew) m.contactThisMove = true;
-            if (g_game.p[1 - idx].fstate == FState::Hitstun) m.hitThisMove = true;
+            if (OtherHit(idx)) m.hitThisMove = true;
         } else if (f == FState::Recovery && m.seenActive) {
-            if (g_game.p[1 - idx].fstate == FState::Hitstun && m.recoveryFrames < 2) m.hitThisMove = true;
+            if (OtherHit(idx) && m.recoveryFrames < 2) m.hitThisMove = true;
             m.recoveryFrames++;
             m.sinceActive++;
         }
     } else if (m.inMove) {
         m.inMove = false;
         FinalizeMove(idx, m, false);
-        m.segName.clear();
+        m.stretch.Begin();
         m.segWindowEnd = -1;
     }
     // free to act = the fighter's own state is neutral, even while a lingering projectile / trap of theirs is
@@ -920,17 +738,30 @@ static void ClassifyIJ2(int idx, const ij2::PlayerSnap& ps) {
     StageCell(m, f, ps.stateFlags);
 }
 
+// The game's frame counter starts again with every fight. The moves, bars and numbers of the last one are not about these fighters.
+static void NewFight() {
+    for (int i = 0; i < 2; ++i) {
+        g_game.meter[i] = PlayerMeter(); g_game.p[i] = PlayerSample();
+        g_ep[i] = Episode(); g_needContact[i] = false; g_flagLog[i].clear();
+        g_prevMelee[i] = -1; g_prevMeleePtr[i] = 0;
+    }
+    g_bothIdle = 0;
+    g_game.cellsHeld = g_game.cellsCut = false;
+}
 static bool GameTickIJ2() {
     if (!ij2::Ready() || g_cfg.demo) return false;
     // every simulated frame, even when the game renders slower than it simulates
     for (ij2::Snapshot& sn : ij2::TakeFrames()) {
         if (sn.frame == g_lastIJ2Tick) continue;
+        if (sn.frame < g_lastIJ2Tick) NewFight();
         g_lastIJ2Tick = sn.frame;
         g_traceTick = sn.frame;
         if (!sn.p[0].valid && !sn.p[1].valid) continue;
         g_game.logicalFrame++;
+        bool other = false;
         for (int i = 0; i < 2; ++i)
-            if (sn.p[i].charKey && sn.p[i].charKey != g_charKey[i]) { g_charKey[i] = sn.p[i].charKey; movelist::RequestScan(); }
+            if (sn.p[i].charKey && sn.p[i].charKey != g_charKey[i]) { g_charKey[i] = sn.p[i].charKey; other = true; }
+        if (other) movelist::RequestScan();
         ClassifyIJ2(0, sn.p[0]);
         ClassifyIJ2(1, sn.p[1]);
         CommitCells();

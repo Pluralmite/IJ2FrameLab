@@ -15,7 +15,7 @@ Kind Next(Tracker& t, Kind base, uint32_t flags, int& rewriteBack) {
         t = Tracker();
         return base;
     }
-    if ((flags & 0xC) == 0xC) {   // 0x460D: lying on the ground
+    if (OnGround(flags)) {
         t.phase = 1;
         t.zeroRun = 0;
         return Kind::Down;

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 #include <string>
+#include "movename.h"
 #include <mutex>
 
 namespace ij2 {
@@ -42,8 +43,8 @@ struct PlayerSnap {
     bool projAlive = false, projActive = false;
     bool contactNew = false;
     uint32_t charKey = 0;            // which character (hash of the character asset name, e.g. char_hellboy_mstr)
-    std::string charName;            // character asset name (info+0xC0)
-    std::string moveName;            // special move being performed, e.g. ST_LogKick ([[obj+0xDD0]]), else empty
+    std::string charName;            // see CharName
+    mvn::Move move;                  // the attack that was started last (valid while the fighter is attacking)
     std::vector<std::pair<uintptr_t, int>> hitObjs;   // this fighter's attack objects (melee / shaped / projectile) and their state         // an attack connected this frame (new CollisionResolutionObj)   // owns a live projectile / non-melee attack object           // the game hit-tested this fighter's strike spheres this frame
     bool valid = false;
     Vec3 pos{};
@@ -90,6 +91,7 @@ std::string BoneName(int nameIndex);
 // Game-thread helpers (valid only inside the tick callback)
 uintptr_t GameInfo();
 bool GamePaused();                 // pause menu open
+std::string CharName(uintptr_t info);   // of a player info: "char_superman_mstr", for a turtle his own ("char_raphael_mstr"), "" = none
 uintptr_t GetInfo(int plr);
 uintptr_t GetObj(int plr);
 

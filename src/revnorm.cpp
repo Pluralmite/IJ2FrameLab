@@ -361,18 +361,23 @@ static void Remove(int slot) {
 static std::mutex g_tickMtx;
 static bool g_down = false;   // guarded by g_tickMtx
 
+uintptr_t PracticeInfo() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        g_gpi = FindPracticeInfo();
+        g_resolved = true;
+        if (g_gpi) Log("revnorm: practice settings at rva %llX", (unsigned long long)(g_gpi - mem::ModuleBase()));
+        else Log("revnorm: practice settings not found");
+    });
+    return g_gpi;
+}
+
 void Tick(bool offlinePractice) {
     std::lock_guard<std::mutex> tl(g_tickMtx);
     if (g_down) return;
     offlinePractice = offlinePractice && g_enabled && o_Perform;   // without the hook a basic attack would never come out
-    if (!g_resolved) {
-        if (!offlinePractice) return;
-        g_resolved = true;
-        g_gpi = FindPracticeInfo();
-        if (g_gpi) Log("revnorm: practice settings at rva %llX", (unsigned long long)(g_gpi - mem::ModuleBase()));
-        else { Log("revnorm: practice settings not found - reversal normals are off"); snprintf(g_status, sizeof(g_status), "not available (game build not recognised)"); }
-    }
-    if (!g_gpi) return;
+    if (!g_resolved && !offlinePractice) return;
+    if (!PracticeInfo()) { snprintf(g_status, sizeof(g_status), "not available (game build not recognised)"); return; }
     if (!offlinePractice) {
         for (int sl = 0; sl < kSlots; ++sl) Remove(sl);
         snprintf(g_status, sizeof(g_status), !o_Perform ? "not available (game build not recognised)" : g_enabled ? "off (not in practice)" : "off");
@@ -407,6 +412,9 @@ const char* Status() { return g_status; }
 
 void DebugSet(unsigned offset, unsigned value) {
     if (!g_gpi || offset >= 0x148) return;
+    // the lists (pointer, count, capacity) are not settings: a changed pointer byte crashes the game later
+    const unsigned in = offset >= 0x48 && offset < 0xC8 ? (offset - 0x48) % 0x40 : 0;
+    if (offset < 0x20 || in >= 0x18) { Log("revnorm: +%X belongs to a list, not written", offset); return; }
     uint8_t b = (uint8_t)value;
     mem::Write(g_gpi + offset, b);
     Log("revnorm: test write practice settings +%X = %u", offset, value);

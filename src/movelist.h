@@ -13,8 +13,11 @@ struct Entry {
     float damage = 0, blockDamage = 0;   // fractions of total health
     int startup = 0, active = 0, recovery = 0, blockAdv = 0, hitAdv = 0, cancel = 0;
     int category = 1;      // 1 basic attacks / strings, 2 special moves (others: character power ...)
-    int flags = 0;         // the 10 header flag dwords, one bit each
+    int flags = 0;         // the header's flags (see ParseRecord)
+    bool numbers = false;  // the frame data can be shown (false: the game gives none, or two versions differ)
 };
+bool ParseRecord(const int32_t* rec, Entry& e);       // 26 dwords from an entry's name pointer on; everything but the name
+void Merge(std::map<std::string, Entry>& t, const Entry& e);
 void RequestScan();                                   // start a background scan (no-op if one is running)
 bool Scanning();
 int Generation();                                     // bumps after every finished scan

@@ -4,6 +4,12 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <string>
+#include "quickload.h"
+#include "resetkeys.h"
+#include "aioptions.h"
+#include "dummyrec.h"
+#include "gameinput.h"
+#include "hittext.h"
 #include "MinHook.h"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -65,6 +71,7 @@ static LRESULT CALLBACK HookedWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         // while the bot drives the game, don't let it see that it lost focus
         if ((msg == WM_ACTIVATEAPP && !w) || (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) || msg == WM_KILLFOCUS) return 0;
     }
+    if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && w == VK_F10) return 0;   // F10 is ours; Windows would hold the game for its window menu
     static int kbLogged = 0;
     if (msg == WM_KEYDOWN && kbLogged < 3 && w != VK_F1 && (w < VK_F1 || w > VK_F12)) { kbLogged++; Log("input: keyboard key down %02X", (unsigned)w); }
     // FRAME LAB menu open: keyboard presses are for it, not for the game (key-ups still pass)
@@ -156,6 +163,7 @@ static bool InitImGui(IDXGISwapChain* sc) {
                 g_uiFont = io.Fonts->AddFontFromFileTTF(c, 17.f);   // first font added = ImGui default
                 g_valueFont = io.Fonts->AddFontFromFileTTF(c, 30.f);
                 g_menuFont = io.Fonts->AddFontFromFileTTF(c, 48.f);
+                { static const ImWchar caps[] = {0x20, 0x5A, 0}; g_bigFont = io.Fonts->AddFontFromFileTTF(c, 100.f, nullptr, caps); }
                 break;
             }
         if (!g_uiFont) io.Fonts->AddFontDefault();
@@ -349,6 +357,12 @@ extern "C" __declspec(dllexport) int CoreStop() {
     g_stopping = true;                     // hooks become pass-through immediately
     pm::Shutdown();   // put the pause-menu script back before our text hook goes away
     revn::Shutdown();   // take our entries out of the reversal list
+    ql::Shutdown();
+    rkeys::Shutdown();
+    aiopt::Shutdown();   // AI OPTIONS gets its own rows back
+    drec::Shutdown();   // the dummy gets its AI back
+    gin::Shutdown();
+    hittext::Shutdown();
     MH_DisableHook(MH_ALL_HOOKS);
     Sleep(300);                            // let game threads leave our detours / trampolines
     if (g_hwnd && g_origWndProc) SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_origWndProc);

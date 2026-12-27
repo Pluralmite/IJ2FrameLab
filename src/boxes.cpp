@@ -111,8 +111,9 @@ void DrawStrike(ImDrawList* dl, const Camera& cam, const ij2::Snapshot& s, int l
         const auto& ps = s.p[p];
         bool live = !ps.strike.empty();
         if (live) { last[p] = ps.strike; lastTick[p] = s.frame; }
+        if (s.frame < lastTick[p]) last[p].clear();        // the counter started again: that hit was in the fight before
         if (last[p].empty()) continue;
-        uint64_t age = s.frame >= lastTick[p] ? s.frame - lastTick[p] : 0;
+        const uint64_t age = s.frame - lastTick[p];
         if (!live && (int)age > lingerFrames) continue;
         float am = live ? 1.f : 0.35f * (1.f - (float)age / (float)(lingerFrames + 1));
         unsigned col = g_cfg.colHit;

@@ -14,26 +14,38 @@ namespace pm {
 
 // ---- layout facts (PauseMenu.mko / MenuScreen.mko, Steam build of Dec 2026; see tools/practice/NOTES.md)
 static const char kItemName[] = "FrameLab";       // name of our menu item (the string the patch writes)
-static const uint32_t kItemHash = 0x890e186c;     // its callback: an empty script function
 static const int kItemCount = pmpatch::kItemCount;   // practice menu items once patched
 static const int kItemPos = pmpatch::kItemPos;       // our row
 // menu item: +0x00 name (char*), +0x08 callback hash, +0x28 the menu it belongs to
 // menu:      +0x08 items (item**), +0x10 count
 // menu state (data of MenuScreen.mko): +0x58 current menu, +0x60 always -1, +0x6C cursor index
 static const int kStateMenu = 0x58, kStateCursor = 0x6C;
+// what never changes in that data: +0x128 holds this list. The game keeps the live copy anywhere in its memory (seen next
+// to the pause menu's own data, and 6 GB away from it), so it is looked for by content.
+static const int kStateMark = 0x128;
+static const uint64_t kMark[5] = {0x4B0, 0x0000000700000006ull, 0x0000000100000000ull, 0x0000000300000002ull, 0x0000000500000004ull};
 
 enum class Block { Unknown, Searching, Original, Patched, Unsupported };
 static std::atomic<Block> g_block{Block::Unknown};
 static std::atomic<uintptr_t> g_blob{0};
 static std::atomic<uintptr_t> g_keyPtr{0};        // where the game keeps our item's name (seen by the text lookup)
 static std::atomic<bool> g_stop{false};
-static uintptr_t g_state = 0;                     // menu state base, 0 = not located (render thread only)
-static uintptr_t g_stateKey = 0;                  // the key pointer g_state was located with
-static ULONGLONG g_nextSearch = 0, g_nextLocate = 0;
+static std::atomic<uintptr_t> g_state{0};        // menu state base, 0 = not located
+static ULONGLONG g_nextSearch = 0, g_nextScan = 0;
 static int g_searches = 0;
 static std::thread g_thread;
+static std::thread g_scanThread;                  // looks for copies of the menu state
+static std::atomic<bool> g_scanning{false};
+static std::mutex g_candMtx;
+static std::vector<uintptr_t> g_cands;            // guarded by g_candMtx
 static std::mutex g_statusMtx;
 static std::string g_status = "off";
+
+static std::atomic<bool> g_signal{false}, g_started{false};
+void UseSignal() { g_signal = true; }
+bool HasSignal() { return g_signal; }
+void RowStarted() { g_started = true; }
+bool TakeStarted() { return g_started.exchange(false); }
 
 static void SetStatus(const std::string& s) {
     std::lock_guard<std::mutex> l(g_statusMtx);
@@ -168,47 +180,42 @@ bool RowHighlighted() {
     uintptr_t items = mem::ReadOr<uintptr_t>(menu + 8, 0);
     return NameIsOurs(mem::ReadOr<uintptr_t>(items + cur * 8, 0));
 }
-// The menu state lives close to the pause menu's own data, so only the neighbourhood of our item's name is searched:
-// first the item (name pointer followed by our hash), from it the menu, then the place that points at that menu and
-// has -1 in the next int (the state's "current menu" field).
-static bool LocateState(uintptr_t key, uintptr_t span) {
-    uintptr_t lo = key > span ? key - span : 0x10000, hi = key + span;
-    uintptr_t menu = 0;
-    ForEachHeapChunk(lo, hi, [&](uintptr_t base, const uint8_t* b, size_t n) {
-        for (size_t i = (8 - (base & 7)) & 7; i + 16 <= n; i += 8) {
-            uint64_t v;
-            memcpy(&v, b + i, 8);
-            if (v != key) continue;
-            uint64_t h;
-            memcpy(&h, b + i + 8, 8);
-            if (h != kItemHash) continue;
-            uintptr_t m = mem::ReadOr<uintptr_t>(base + i + 0x28, 0);
-            if (MenuIsOurs(m)) { menu = m; return false; }
-        }
-        return true;
-    });
-    if (!menu) return false;
-    uintptr_t state = 0;
-    ForEachHeapChunk(lo, hi, [&](uintptr_t base, const uint8_t* b, size_t n) {
-        for (size_t i = (8 - (base & 7)) & 7; i + 16 <= n; i += 8) {
-            uint64_t v;
-            memcpy(&v, b + i, 8);
-            if (v != menu) continue;
-            int32_t next;
-            memcpy(&next, b + i + 8, 4);
-            if (next != -1) continue;
-            uintptr_t cand = base + i - kStateMenu;
-            int cur = mem::ReadOr<int>(cand + kStateCursor, -1);
-            if (cur < 0 || cur >= kItemCount) continue;
-            state = cand;
-            return false;
-        }
-        return true;
-    });
-    if (!state) return false;
-    g_state = state;
-    Log("pausemenu: menu state at %llX (menu %llX)", (unsigned long long)state, (unsigned long long)menu);
-    return true;
+static bool StateShowsOurs(uintptr_t st) {
+    return st && mem::ReadOr<int>(st + kStateMenu + 8, 0) == -1 && MenuIsOurs(mem::ReadOr<uintptr_t>(st + kStateMenu, 0));
+}
+// Worker thread. want = the pause menu is open: find the copy whose current menu is ours (the known copies first, they
+// take a few milliseconds; then all of memory). Otherwise only collect the copies, ready for the first pause.
+static void ScanThread(bool want) {
+    const ULONGLONG t0 = GetTickCount64();
+    uintptr_t live = 0;
+    std::vector<uintptr_t> known;
+    { std::lock_guard<std::mutex> l(g_candMtx); known = g_cands; }
+    if (want) for (uintptr_t c : known) if (g_stop || StateShowsOurs(c)) { live = c; break; }
+    if (!live && !g_stop) {
+        std::vector<uintptr_t> found;
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        ForEachHeapChunk((uintptr_t)si.lpMinimumApplicationAddress, (uintptr_t)si.lpMaximumApplicationAddress, [&](uintptr_t base, const uint8_t* b, size_t n) {
+            for (size_t i = (8 - (base & 7)) & 7; i + sizeof(kMark) <= n && i < (1 << 20); i += 8) {
+                uint64_t v;
+                memcpy(&v, b + i, 8);
+                if (v != kMark[0] || memcmp(b + i, kMark, sizeof(kMark)) != 0) continue;
+                const uintptr_t st = base + i - kStateMark;
+                found.push_back(st);
+                if (want && StateShowsOurs(st)) { live = st; return false; }
+            }
+            return found.size() < 200000;
+        });
+        if (!live) { std::lock_guard<std::mutex> l(g_candMtx); g_cands.swap(found); }
+        Log("pausemenu: %d copies of the menu state read in %llu ms", (int)(live ? known.size() : g_cands.size()), (unsigned long long)(GetTickCount64() - t0));
+    }
+    if (live) { g_state = live; Log("pausemenu: menu state at %llX (after %llu ms)", (unsigned long long)live, (unsigned long long)(GetTickCount64() - t0)); }
+    g_scanning = false;
+}
+static void StartScan(bool want) {
+    if (g_scanning.exchange(true)) return;
+    if (g_scanThread.joinable()) g_scanThread.join();
+    g_scanThread = std::thread(ScanThread, want);
 }
 
 // Tick (render thread) and Shutdown (unload thread) exclude each other, and nothing is started once Shutdown has run:
@@ -216,7 +223,7 @@ static bool LocateState(uintptr_t key, uintptr_t span) {
 static std::mutex g_tickMtx;
 static bool g_down = false;   // guarded by g_tickMtx
 
-void Tick(bool offlinePractice, bool paused) {
+void Tick(bool offlinePractice, bool paused, bool rootMenu) {
     std::lock_guard<std::mutex> tl(g_tickMtx);
     if (g_down) return;
     const ULONGLONG now = GetTickCount64();
@@ -231,19 +238,16 @@ void Tick(bool offlinePractice, bool paused) {
         } else if (b == Block::Original && !paused) {
             Apply();
         }
-        // Locate the menu state once the patched menu has been shown (the text lookup has then seen our item). The
-        // search runs once per name pointer; a state that is already known and still shows our menu is kept.
-        uintptr_t key = g_keyPtr;
-        if (g_block == Block::Patched && paused && key && key != g_stateKey && now >= g_nextLocate) {
-            if (g_state && MenuIsOurs(mem::ReadOr<uintptr_t>(g_state + kStateMenu, 0))) {
-                g_stateKey = key;
-            } else {
-                static int fails = 0;
-                g_state = 0;
-                if (LocateState(key, 32u << 20) || (fails == 2 && LocateState(key, 512u << 20))) { g_stateKey = key; fails = 0; }
-                else if (++fails >= 3) { g_stateKey = key; fails = 0; Log("pausemenu: menu state not found near %llX", (unsigned long long)key); }
-                g_nextLocate = now + 400;
-            }
+        // the menu state: looked for once at the start of a session, and again when the menu is open and none of the
+        // copies found so far is the live one (g_state itself is kept: it stays valid from one pause to the next)
+        const Block cur = g_block;
+        if (!g_signal && (cur == Block::Patched || cur == Block::Original)) {
+            static bool first = true;
+            if (first) { first = false; StartScan(false); }
+            else if (paused && rootMenu && cur == Block::Patched && g_keyPtr) {
+                if (StateShowsOurs(g_state)) g_nextScan = now + 2000;
+                else if (!g_scanning && now >= g_nextScan) { g_nextScan = now + 5000; StartScan(true); }   // also while a submenu is open: harmless, nothing matches
+            } else g_nextScan = 0;
         }
     } else if (b == Block::Patched) {
         Restore();
@@ -255,6 +259,7 @@ void Shutdown() {
     std::lock_guard<std::mutex> tl(g_tickMtx);
     g_down = true;
     if (g_thread.joinable()) g_thread.join();
+    if (g_scanThread.joinable()) g_scanThread.join();
     if (g_block == Block::Patched) Restore();
     g_state = 0;
 }

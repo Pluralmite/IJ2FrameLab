@@ -1,11 +1,18 @@
 #include <map>
 #include <cstring>
 #include <cmath>
+#include "playerselect.h"
+#include "quickload.h"
+#include "aioptions.h"
+#include "dummyrec.h"
+#include "hittext.h"
 #include "ij2.h"
 #include "pausemenu.h"
+#include "pickmodel.h"
 #include "memory.h"
 #include "log.h"
 #include "MinHook.h"
+#include "resetkeys.h"
 #include "revnorm.h"
 #include "trace.h"
 #include "bot.h"
@@ -29,7 +36,7 @@ enum {
     S_MKProcDispatch, S_Dispatch, S_FindGameInfo, S_GetInfo, S_GetObj, S_GetPos, S_CamSetPos,
     S_GetBonePos, S_GetBoneName, S_GetNames, S_SlowGameTime,
     S_CollCtor0, S_CollCtor1, S_MeleeCtor, S_ProjCtor, S_PCICtor, S_ResCtor, S_StrikeTest, S_AttachMat,
-    S_AnimClock, S_Localize,
+    S_AnimClock, S_Localize, S_StartAttack, S_StartCommand,
     S_COUNT
 };
 static Sig g_sigs[S_COUNT] = {
@@ -57,6 +64,10 @@ static Sig g_sigs[S_COUNT] = {
     {"AnimClock", "4C 89 74 24 48 48 8B CF 0F 29 74 24 20 E8 ? ? ? ? 0F 28 F0", 14, true, 0},
     // text lookup with fallback: const wchar_t* f(const char* section, const char* key, const wchar_t* fallback, void*)
     {"Localize", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 83 3D ? ? ? ? 00 49 8B E9 49 8B D8 48 8B FA 48 8B F1", 0, false, 0},
+    // the game starts the script function of every attack here: proc* f(fighter, script, function id, int, int, int)
+    {"StartAttack", "48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 60 48 C7 44 24 50 FE FF FF FF 48 89 9C 24 B0 00 00 00 45 8B F9 45 8B E8 4C 8B F2 48 8B F9 48 8B 99 20 0A 00 00", 0, false, 0},
+    // ... and the command of every special: void f(fighter, command, int, float, int, int, int)
+    {"StartCommand", "48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 8B 42 40 33 ED 0F 29 74 24 30 0F 28 F3 45 8B F8 48 8B FA 48 8B F1 3D 70 17 00 00 73 38 44 8B C8", 0, false, 0},
 };
 
 // vtable RVAs for this build, verified at runtime through RTTI names
@@ -490,7 +501,128 @@ static void Track(int ctorIdx, uintptr_t self, uintptr_t a1, uintptr_t a2, uintp
 CTOR_HOOK(0) CTOR_HOOK(1) CTOR_HOOK(2) CTOR_HOOK(3) CTOR_HOOK(4) CTOR_HOOK(5)
 static Ctor7 g_ctorHooks[6] = {h_Ctor0, h_Ctor1, h_Ctor2, h_Ctor3, h_Ctor4, h_Ctor5};
 
+// ----------------------------------------------------------------------------- which move is running (game thread)
+typedef const wchar_t* (*LocalizeFn)(const char* section, const char* key, const wchar_t* fallback, void*);
+static LocalizeFn o_Localize = nullptr;      // the game's text lookup (hooked further down)
+typedef uintptr_t (*StartAttackFn)(uintptr_t fighter, uintptr_t script, uint32_t function, int a4, int a5, int a6);
+static StartAttackFn o_StartAttack = nullptr;
+typedef void (*StartCommandFn)(uintptr_t fighter, uintptr_t command, int a3, float a4, int a5, int a6, int a7);
+static StartCommandFn o_StartCommand = nullptr;
+struct Started { uintptr_t fighter; uint32_t function; uintptr_t command; uint32_t seq; };   // command: 0 = a normal or string hit
+static Started g_started[8];                 // the last start of each fighter (assists and the like have their own)
+static uint32_t g_startSeq = 0;
+static void NoteStart(uintptr_t fighter, uint32_t function, uintptr_t command) {
+    Started* s = &g_started[0];
+    for (Started& e : g_started) { if (e.fighter == fighter) { s = &e; break; } if (e.seq < s->seq) s = &e; }
+    *s = {fighter, function, command, ++g_startSeq};
+}
+static uintptr_t h_StartAttack(uintptr_t fighter, uintptr_t script, uint32_t function, int a4, int a5, int a6) {
+    NoteStart(fighter, function, 0);
+    return o_StartAttack(fighter, script, function, a4, a5, a6);
+}
+static void h_StartCommand(uintptr_t fighter, uintptr_t command, int a3, float a4, int a5, int a6, int a7) {
+    o_StartCommand(fighter, command, a3, a4, a5, a6, a7);   // (starts the command's function through StartAttack, or in the script that runs)
+    NoteStart(fighter, mem::ReadOr<uint32_t>(command + 0x50, 0), command);
+}
+// the text of the game's own move list for an entry, in the language the game runs in
+static bool MoveText(const std::string& key, std::string& out) {
+    static const wchar_t missing[] = L"";
+    const wchar_t* w = o_Localize ? o_Localize("Movelist", key.c_str(), missing, nullptr) : nullptr;
+    if (!w || w == missing) return false;
+    out.clear();
+    bool tag = false;
+    for (int i = 0; w[i] && i < 64; ++i) {
+        const wchar_t ch = w[i];
+        if (ch == L'<') tag = true;
+        else if (ch == L'>' && tag) tag = false;
+        else if (tag) continue;
+        else if (ch < 0x80) out += (char)ch;
+        else if (ch <= 0xFF) { out += (char)(0xC0 | (ch >> 6)); out += (char)(0x80 | (ch & 0x3F)); }
+        else return false;   // not in our font: the internal name instead
+    }
+    return !out.empty();
+}
+static std::string CommandName(uintptr_t command) {
+    const uintptr_t np = command > 0x10000 ? mem::ReadOr<uintptr_t>(command, 0) : 0;
+    char b[64] = {};
+    if (np <= 0x10000 || !mem::ReadRaw(np, b, sizeof(b) - 1)) return "";
+    int k = 0;
+    while (k < 63 && b[k] > 32 && b[k] < 127) ++k;
+    return k >= 3 && b[k] == 0 ? std::string(b, k) : "";
+}
+// The specials the game listens for on this fighter: { Command* list[100]; int count } at +9D68, and the ones all fighters have at
+// +17A80. Command: +0 char* name, +50 id of the function it starts. Here: the names of those that start `function`.
+static void Registered(uintptr_t obj, uint32_t function, std::vector<std::string>& out) {
+    static const struct { uintptr_t list, count; } k[] = {{0x9D68, 0xA088}, {0x17A80, 0x17DA0}};
+    for (auto& l : k) {
+        const uint32_t n = mem::ReadOr<uint32_t>(obj + l.count, 0);
+        uint64_t cmd[100];
+        if (n == 0 || n > 100 || !mem::ReadRaw(obj + l.list, cmd, n * 8)) continue;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!mem::LooksLikePointer(cmd[i]) || mem::ReadOr<uint32_t>((uintptr_t)cmd[i] + 0x50, 0) != function) continue;
+            const std::string name = CommandName((uintptr_t)cmd[i]);
+            if (!name.empty() && std::find(out.begin(), out.end(), name) == out.end()) out.push_back(name);
+        }
+    }
+}
+static mvn::Move RunningMove(int p, uintptr_t obj, const std::string& charName) {
+    static mvn::Names names[2];
+    static std::string who[2];
+    static int gen[2] = {-1, -1};
+    if (who[p] != charName || gen[p] != movelist::Generation()) {
+        who[p] = charName; gen[p] = movelist::Generation();
+        names[p].Set(mvn::FighterOf(charName), movelist::Table());
+    }
+    Started last{};
+    for (const Started& e : g_started) if (e.fighter == obj) last = e;
+    // fighter+DD0: the command of the special that is running. Set when it starts, cleared before every other move but the next hit
+    // of a string; a special out of a string does not have it either
+    const uintptr_t e = mem::ReadOr<uintptr_t>(obj + 0xDD0, 0);
+    const std::string cmd = CommandName(e);
+    const uint32_t fn = last.function;
+    const bool byCommand = !cmd.empty() && last.command == e;
+    static std::vector<std::string> registered[2];
+    static uint32_t regSeq[2];
+    if (regSeq[p] != last.seq) {
+        regSeq[p] = last.seq; registered[p].clear();
+        if (fn && !byCommand) Registered(obj, fn, registered[p]);
+    }
+    const mvn::Move& m = names[p].Get(fn, byCommand, cmd, registered[p], MoveText);
+    static uint32_t loggedFn[2]; static std::string loggedCmd[2]; static int logged[2] = {-1, -1};
+    if ((fn != loggedFn[p] || cmd != loggedCmd[p] || gen[p] != logged[p]) && (fn || !cmd.empty())) {
+        loggedFn[p] = fn; loggedCmd[p] = cmd; logged[p] = gen[p];
+        static std::map<std::string, bool> told;   // each one once
+        const std::string key = who[p] + "/" + cmd + "/" + std::to_string(fn) + "/" + m.entry + "/" + m.name;
+        if (told.size() < 4000 && !told[key]) {
+            told[key] = true;
+            Log("attack: P%d function %08X command %s%s list %s%s -> %s \"%s\"%s", p + 1, fn, cmd.empty() ? "-" : cmd.c_str(), byCommand || cmd.empty() ? "" : " (earlier)",
+                registered[p].empty() ? "-" : registered[p][0].c_str(), registered[p].size() > 1 ? "+" : "", m.entry.empty() ? "not in the move list" : m.entry.c_str(), m.name.c_str(),
+                m.known ? "" : " UNKNOWN");
+        }
+    }
+    return m;
+}
+
 // ----------------------------------------------------------------------------- game accessors
+// info+C0 the character ("char_superman_mstr"). The four turtles are all "char_tmnt_mstr"; the weapon in the loadout decides, and then
+// info+F0 is the script of the turtle ("char_raphael_mstr.mko").
+static std::string AssetName(uintptr_t at) {
+    char b[64] = {};
+    const uintptr_t p = mem::ReadOr<uintptr_t>(at, 0);
+    if (p <= 0x10000 || !mem::ReadRaw(p, b, sizeof(b) - 1)) return "";
+    int k = 0;
+    while (k < 63 && b[k] > 32 && b[k] < 127) ++k;
+    return k >= 5 && b[k] == 0 && !strncmp(b, "char_", 5) ? std::string(b, k) : "";
+}
+std::string CharName(uintptr_t info) {
+    std::string n = AssetName(info + 0xC0);
+    if (n == "char_tmnt_mstr") {
+        std::string who = AssetName(info + 0xF0);
+        who = who.substr(0, who.find('.'));
+        if (pick::TurtleOf(who)) n = who;
+    }
+    return n;
+}
 // GameInfo+0x10: 1 while the game's pause menu is open (found by diffing memory paused vs running)
 bool GamePaused() {
     // GI+0x10 = paused, GI+0x14 = why: 0x200 pause menu ... 7 = halted by our own freeze / frame step
@@ -742,32 +874,11 @@ static void OnTick() {
             RefreshBones(p, ps.obj);
             ps.charKey = g_boneCache[p].charKey;
             {   // character identity: the character's asset name (skeletons are shared between characters)
-                static uintptr_t lastInfo[2], lastStr[2];
                 static std::string name[2];
-                uintptr_t sp = mem::ReadOr<uintptr_t>(ps.info + 0xC0, 0);
-                if (ps.info != lastInfo[p] || sp != lastStr[p]) {
-                    lastInfo[p] = ps.info; lastStr[p] = sp;
-                    char b[64] = {};
-                    SIZE_T got = 0;
-                    std::string n;
-                    if (sp > 0x10000 && ReadProcessMemory(GetCurrentProcess(), (void*)sp, b, sizeof(b) - 1, &got)) {
-                        int k = 0;
-                        while (k < 63 && b[k] > 32 && b[k] < 127) ++k;
-                        if (k >= 5 && b[k] == 0 && !strncmp(b, "char_", 5)) n.assign(b, k);
-                    }
-                    if (n != name[p]) { name[p] = n; Log("P%d: character %s", p + 1, n.empty() ? "?" : n.c_str()); }
-                }
+                const std::string n = CharName(ps.info);       // read every time: a new fight may put another name at the same address
+                if (n != name[p]) { name[p] = n; Log("P%d: character %s", p + 1, n.empty() ? "?" : n.c_str()); }
                 ps.charName = name[p];
-                {   // name of the special move in progress (the game keeps a pointer to the move's script entry)
-                    uintptr_t e = mem::ReadOr<uintptr_t>(ps.obj + 0xDD0, 0);
-                    uintptr_t np = e > 0x10000 ? mem::ReadOr<uintptr_t>(e, 0) : 0;
-                    char b[64] = {};
-                    if (np > 0x10000 && mem::ReadRaw(np, b, sizeof(b) - 1)) {
-                        int k = 0;
-                        while (k < 63 && b[k] > 32 && b[k] < 127) ++k;
-                        if (k >= 4 && b[k] == 0 && strchr(b, '_')) ps.moveName.assign(b, k);
-                    }
-                }
+                ps.move = RunningMove(p, ps.obj, ps.charName);
                 if (!name[p].empty()) {
                     uint32_t h = 2166136261u;
                     for (char ch : name[p]) { h ^= (uint8_t)ch; h *= 16777619u; }
@@ -1062,9 +1173,9 @@ static bool VerifyVtable(VtDef& v) {
 }
 
 // ---- text lookup hook: gives the FRAME LAB pause-menu row its label (the game has no text for our item and would show BUG_ME)
-static const wchar_t* (*o_Localize)(const char*, const char*, const wchar_t*, void*) = nullptr;
 static std::atomic<int> g_locLog{0};
 static const wchar_t* h_Localize(const char* section, const char* key, const wchar_t* fallback, void* a4) {
+    if (const wchar_t* ours = psel::OnTextKey(key)) return ours;
     if (const wchar_t* ours = pm::OnTextKey(section, key)) {
         if (g_locLog > 0) { --g_locLog; Log("loc: [%s, %s] -> ours", section ? section : "(null)", key); }
         return ours;
@@ -1129,7 +1240,14 @@ bool Init() {
         HookAt(g_sigs[S_CamSetPos].addr, (void*)h_CamSetPos, (void**)&o_CamSetPos, "MKCamera::SetPosition");
         HookAt(g_sigs[S_StrikeTest].addr, (void*)h_StrikeTest, (void**)&o_StrikeTest, "StrikeVsHurtTest");
         if (g_sigs[S_Localize].addr) HookAt(g_sigs[S_Localize].addr, (void*)h_Localize, (void**)&o_Localize, "Localize");
+        if (g_sigs[S_StartAttack].addr) HookAt(g_sigs[S_StartAttack].addr, (void*)h_StartAttack, (void**)&o_StartAttack, "StartAttack");
+        if (g_sigs[S_StartCommand].addr) HookAt(g_sigs[S_StartCommand].addr, (void*)h_StartCommand, (void**)&o_StartCommand, "StartCommand");
         revn::InstallHooks();   // basic attacks as practice reversal choices
+        drec::InstallHooks();   // dummy recordings with random playback
+        aiopt::InstallHooks();   // ... and their rows in AI OPTIONS
+        ql::InstallHooks();      // the fight again with other characters or another stage
+        rkeys::InstallHooks();   // RESET and a direction
+        hittext::InstallHooks();   // the advantage in the game's own hit text
         const int ctorSig[6] = {S_CollCtor0, S_CollCtor1, S_MeleeCtor, S_ProjCtor, S_PCICtor, S_ResCtor};
         if (vtOk == (int)(sizeof(g_vts) / sizeof(g_vts[0]))) {
             for (int i = 0; i < 6; ++i)

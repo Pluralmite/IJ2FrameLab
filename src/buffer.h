@@ -37,8 +37,10 @@ void SetBotMenus(bool on);
 bool Allowed();                // practice fight running     // scripted input allowed on menus (never in a fight outside practice mode)   // keep a neutral pad 1 connected when no controller is (scripted testing)
 // the pads in all four XInput slots as one, for the mod's own menus (the game listens to every slot too)
 void RealPad(uint16_t& buttons, int16_t& lx, int16_t& ly);
+uint8_t RealRightStick();      // 1 up, 2 down, 4 left, 8 right
 // test helpers: move the first pad (real or scripted) to another slot / listen to the first slot only as 1.1 did
 void SetTestSlot(unsigned slot);
 void SetTestFirstSlotOnly(bool on);
+void SetBotBuffer(bool on);    // scripted presses go through the extended buffer like real ones (off: scripts are played to the frame)
 bool GetPress(uint32_t n, uint16_t& buttons, uint16_t& dirs);
 }

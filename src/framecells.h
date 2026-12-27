@@ -42,4 +42,11 @@ std::vector<Run> Runs(const Cell* cells, int n);
 
 const char* Label(Kind k);
 
+// Hit, block, knockdown, get-up on the first frames: the fighter cannot act. Walking, crouching, dashing, jumping have flags
+// too, but not this bit; an attack of the fighter's own has both 0x4000 and 0x1000.
+inline bool Reacting(uint32_t flags) { return (flags & 0x5000) == 0x4000; }
+// Lying on the ground: 0x460D in every knockdown. The low four bits of the state flags are a number, so the hit reaction
+// bits belong to the test: 0x200E is a neutral jump taking off.
+inline bool OnGround(uint32_t flags) { return (flags & 0x440C) == 0x440C; }
+
 }   // namespace fc

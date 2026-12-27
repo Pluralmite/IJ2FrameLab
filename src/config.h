@@ -33,8 +33,6 @@ struct BoxSource {
 
 struct Config {
     std::string baseDir;   // folder of the mod files (set at start-up)
-    int gapBackdash = 2;   // a gap of this many free frames can be backdashed (to verify in game)
-    int gapArmor = 5;      // meter-burn armor (MB back/forward 3) needs this many
     std::string path;
     std::string dir;
     std::vector<std::string> errors;

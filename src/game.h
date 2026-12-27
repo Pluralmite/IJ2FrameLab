@@ -6,6 +6,7 @@
 #include <string>
 #include <map>
 #include "framecells.h"
+#include "movename.h"
 
 enum class FState : uint8_t { None, Idle, Startup, Active, Recovery, Hitstun, Blockstun };
 
@@ -30,6 +31,7 @@ struct MoveStats {
     bool fromCache = false;
     bool chained = false;    // ended by chaining / canceling into another move
     // official move-list data for this move (from the game's own table), when identified
+    std::string name;        // for the screen, "" = not known (movename)
     bool off = false;
     std::string offName;
     int offType = 0, offStartup = 0, offActive = 0, offRecovery = 0, offBlock = 0, offHit = 0, offCancel = 0;
@@ -75,7 +77,7 @@ struct PlayerMeter {
     float prevSpecStart = 0, prevSpecEnd = 0;
     int segWindowEnd = -1;        // official end of the current hit's active window (frames into the segment), -1 unknown
     MoveStats cur;                // move in progress: official move-list data, identified at its first active frame
-    std::string segName, prevSegName;   // identified move-list name of the current / previous hit
+    mvn::Stretch stretch;         // which move the current segment is
     bool noHitbox = false;        // last move ended without any active frame detected
     int lastTotal = 0;
     bool seenActive = false;
@@ -107,15 +109,21 @@ struct PlayerMeter {
 
 struct MoveCacheEntry { int total = 0; bool hasHit = false, hasBlock = false; int hitAdv = 0, blockAdv = 0; };
 
+// the last advantage that was reported. seq goes up with each one
+struct AdvReport {
+    uint32_t seq = 0;
+    int attacker = 0;             // player index
+    int value = 0;                // from the attacker's side: + = the attacker acts first
+    bool blocked = false, kd = false;
+    uint64_t attackerFree = 0;    // logical frame the attacker was free
+    uint64_t frame = 0;           // logical frame it was reported on
+};
+
 struct GameState {
     uint64_t logicalFrame = 0;
+    AdvReport adv;
     PlayerSample p[2];
     PlayerMeter meter[2];
-    // advantage
-    bool interaction = false;
-    bool advValid = false;
-    int advantageP1 = 0;  // + = P1 acts first
-    bool advLive = false; // still counting
     bool locked = false;  // practice-mode lock active
     std::string lockReason;
     // pause / step

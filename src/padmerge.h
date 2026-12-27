@@ -9,6 +9,7 @@ namespace padm {
 struct PadState {
     uint16_t buttons = 0;        // XINPUT_GAMEPAD wButtons
     int16_t lx = 0, ly = 0;      // left stick
+    uint8_t rs = 0;              // right stick pushed: 1 up, 2 down, 4 left, 8 right
 };
 
 // Report() is called from the thread that polls XInput, the readers from the render thread.
