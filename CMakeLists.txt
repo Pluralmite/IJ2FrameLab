@@ -22,14 +22,34 @@ add_library(IJ2FrameLab SHARED
   src/ij2.cpp
   src/trace.cpp
   src/buffer.cpp
+  src/latepress.cpp
   src/padmerge.cpp
   src/bot.cpp
   src/pmpatch.cpp
   src/pausemenu.cpp
   src/framecells.cpp
   src/revnorm.cpp
+  src/recmix.cpp
+  src/hudmodel.cpp
+  src/hudframe.cpp
+  src/recui.cpp
+  src/glyphs.cpp
+  src/padicons.cpp
+  src/gameinput.cpp
+  src/aimodel.cpp
+  src/aioptions.cpp
+  src/script.cpp
+  src/quickload.cpp
+  src/playerselect.cpp
+  src/pickmodel.cpp
+  src/resetmodel.cpp
+  src/resetkeys.cpp
+  src/hittext.cpp
+  src/dummyrec.cpp
   src/revnorm_names.cpp
   src/movelist.cpp
+  src/movelist_names.cpp
+  src/movename.cpp
   src/dinput_block.cpp
   src/screenshot.cpp
   ${IMGUI_DIR}/imgui.cpp

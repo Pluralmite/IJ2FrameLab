@@ -10,7 +10,7 @@ Download the ready-to-use build from the [latest release](https://github.com/Plu
 
 You do not need a Nexus Mods account. Everything below comes from GitHub.
 
-1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.1.1.zip`. Do not take "Source code"; that is not the mod.
+1. **Download the mod.** Open the [latest release](https://github.com/Pluralmite/IJ2FrameLab/releases/latest). Under **Assets**, click `IJ2FrameLab_v1.2.zip`. Do not take "Source code"; that is not the mod.
 2. **Unzip it.** Right-click the zip and choose **Extract All**. You get a folder named `IJ2FrameLab`.
 3. **Open the game folder.** In Steam, right-click **Injustice 2**, then **Manage** > **Browse local files**. Open `Binaries`, then `Retail`. You are in the right place if you see `Injustice2.exe`.
 4. **Add Ultimate ASI Loader.** Look for `dinput8.dll` in that folder. If it is there (for example because you use I2Hook), skip this step. If not, open the [Ultimate ASI Loader releases](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases), download `dinput8-x64.zip`, and copy the `dinput8.dll` inside it into the `Retail` folder.
@@ -36,14 +36,56 @@ You do not need a Nexus Mods account. Everything below comes from GitHub.
 ## Features
 
 - A frame data panel styled after the game's own move list: start-up, active, recovery, hit/block advantage, cancel and total, all measured live. It can show player 1, player 2 or both.
+- The same frame data built into the game's fight HUD (PANEL STYLE: HUD): frame bars under the health bars, both players' numbers and the advantage in the middle.
 - An advanced panel: a frame-by-frame timeline for both players with the length of every segment, gaps, move names, the frame an attack connected on, and measured numbers next to the move list's.
 - The game's official move-list data for every normal, string, special and super of every loaded character, read from memory and shown in pad notation.
 - Knockdown advantage, meaty and lingering projectile handling, and gaps in strings.
 - Hitboxes and hurtboxes, including projectiles, with separate opacity controls.
 - Basic attacks (1, 2, 3 alone and with a direction, and meter-burn B3 / F3) as choices in the game's own AI OPTIONS rows REVERSAL ATTACK and WAKEUP ATTACK.
+- Dummy recordings: six slots per character, recorded and played at random with one button each, also as wake-up, after a block or after a hit.
+- Change characters and stage from the pause menu, without the select screen.
+- RESET shortcuts: hold a direction with RESET to move the fight to a corner, to the middle, or to swap sides.
 - Freeze and frame-step, HDR-safe screenshots, and an optional extended input buffer.
 - A FRAME LAB entry in the practice pause menu, under PRACTICE OPTIONS, that opens a game-styled options screen. It works with pad, keyboard and mouse, and its options are remembered between game starts.
 - MOVE / RESIZE PANEL in that screen: drag the frame data panel to move it and drag its corner to resize it (pad: D-pad and LB / RB).
+
+## What's new in 1.2
+
+- **Dummy recordings with random playback.** Record up to six things the practice dummy should do and let it play them at random, to practise your defence.
+  - **L3** records into the next empty slot: your controller moves the dummy, recording starts with your first input, L3 again stops. **R3** starts and stops random playback. Both work during the fight. Keyboard: F9 and F10.
+  - **It lives in the game's own AI OPTIONS.** Three new rows under AIR ESCAPE: RANDOM RECORDINGS (OFF, ANY TIME, WAKE-UP, AFTER BLOCK, AFTER HIT; R3 in the fight switches the same setting), PAUSE BETWEEN RECORDINGS, and EDIT RECORDINGS.
+  - **EDIT RECORDINGS** turns the panel into the list of the six slots, with what each one does ("1,1 > HEAT VISION") and how often it comes up (OFF, RARE, NORMAL, OFTEN). Record, delete or try a slot from there, and change the two buttons (L3, R3, right stick).
+  - **RESET BETWEEN RECORDINGS** (top of EDIT RECORDINGS) puts both fighters back 30 frames after each recording, with the game's own position reset: RESET POSITION and RESET DISTANCE in PRACTICE OPTIONS decide where, a corner or your saved position included. A punish or combo on the dummy is never cut off; the 30 frames start when it is free again.
+  - **While you record, your own fighter follows AI OPTIONS**: BLOCK MODE (AUTO, STANCE, ALWAYS, ...), MOVEMENT MODE (stand, duck, jump), escapes, clash and delayed getup, so you can record what works against a blocking or ducking opponent. REVERSAL and WAKEUP ATTACK stay off for it.
+  - A box under the health bars shows which slot played, after the move is over, right away, or never.
+  - Every character has its own six slots. They are kept in `IJ2FrameLab_recordings.txt`.
+- **Change characters and stage without the select screen.** PLAYER SELECT in the practice pause menu opens three rows:
+  - **CHARACTER SELECT** goes to the select screen, as before.
+  - **CHANGE CHARACTERS** shows all names in one grid. Pick player 1, then player 2, and the fight loads again; the cursor starts on the current fighter, so A keeps him. X on the second pick goes on to the stage list, for everything in one load.
+  - **CHANGE STAGE** has the 12 stages and RANDOM.
+  - PRACTICE OPTIONS, AI OPTIONS and random playback stay as they were. Only REVERSAL and WAKEUP ATTACK go back to RANDOM for a new dummy, since they are moves of the old one. A new fighter wears your default loadout.
+  - Leonardo, Michelangelo, Donatello and Raphael are four entries. Each one wears your own loadout with his weapon, or the standard one if you have none. Frame data and recordings are kept for each of them.
+- **RESET SHORTCUTS** (FRAME LAB, off at first): hold a direction and press RESET to choose where both fighters go.
+  - **Left** or **right**: that end of the stage. **Down**: the middle. **Up**: player 1 and player 2 swap sides. RESET alone goes to the last place.
+  - It takes the place of RESET POSITION and P1 POSITION in PRACTICE OPTIONS, so those two are grey while it is on. RESET DISTANCE works as before.
+- **Button prompts follow what you play with.** FRAME LAB, the layout editor and the recordings show Xbox, PlayStation or keyboard buttons and change the moment you use the other device, with your own key bindings, as the game's menus do.
+- **PANEL STYLE: HUD.** The whole advanced frame data display built into the game's fight HUD: frame bars under the health bars, the numbers of both players below them, the advantage in the middle. Pick it in FRAME LAB; the other styles are still there.
+- **HIT TEXT ADVANTAGE** (FRAME LAB, off at first). Adds the measured advantage to the game's own damage text.
+- **Gaps show only their size**, for example 3F. The BACKDASH and ARMOR labels are gone.
+- **Fixed: wrong names for special moves**, for example Wonder Woman's shield bash shown as "Air Shield Toss". The mod could not read four out of five special moves in the game's move list, and then showed the one with the most similar start-up. Now:
+  - The move comes from the game itself: the mod sees which special, normal or string hit the game starts, also in a combo. Nothing is matched by start-up or by buttons any more.
+  - The name is the text of the game's own move list, in your language. Moves the list does not have (air dashes, leaving a stance) get their internal name.
+  - The MOVE LIST numbers belong to exactly that move. If the list has none, only the measured numbers are shown.
+- **Fixed: FRAME LAB sometimes did not open** when selected with A.
+- **Fixed: player 1 sometimes attacked on his own at the start of a fight** with INPUT BUFFER on: a button from the last fight was pressed again. Buttons used in the pause menu are not repeated either.
+- **Fixed: FRAME LAB could stop opening** after a new fight was loaded.
+- **Fixed: a new fight started with the last fight's frame data and hitboxes** on the screen.
+- **Fixed: advantage** after a move whose opponent walked, dashed or jumped right after the stun, and for moves that were punished. A neutral jump no longer shows as a knockdown.
+
+### Known limits
+
+- ENEMY TYPE has to be CUSTOM, AI or HUMAN; with the game's own RECORD or PLAYBACK selected the dummy is left alone.
+- A recording is a series of inputs. From another distance, or against a character of another size, the same inputs can do something else.
 
 ## What's new in 1.1.1
 
@@ -101,8 +143,11 @@ The logic that needs no game is tested on the host:
 ```
 g++ -std=c++17 -Isrc tests/framecells_test.cpp src/framecells.cpp -o fc_test && ./fc_test
 g++ -std=c++17 -Isrc tests/revnorm_test.cpp src/revnorm_names.cpp -o rn_test && ./rn_test
+g++ -std=c++17 -Isrc tests/movename_test.cpp src/movename.cpp src/movelist_names.cpp -o mn_test && ./mn_test
 g++ -std=c++17 -Isrc tests/pmpatch_test.cpp src/pmpatch.cpp -o pm_test && ./pm_test <your game>/MKScript/PauseMenu.mko
 ```
+
+The other files in `tests/` have their build command in the first lines.
 
 ## Source layout
 
@@ -112,13 +157,20 @@ g++ -std=c++17 -Isrc tests/pmpatch_test.cpp src/pmpatch.cpp -o pm_test && ./pm_t
 | `src/dllmain.cpp` | DX11 Present hook, ImGui setup, window/input hooks |
 | `src/ij2.cpp` | Game integration: player objects, collision objects, hurt/hit shapes, game mode, freeze/step |
 | `src/game.cpp` | Frame meter, move segmentation, advantage, knockdowns, gaps, move identification |
-| `src/movelist.cpp` | Reads the game's move-list frame data tables and turns names into notation |
+| `src/movelist.cpp`, `src/movelist_names.cpp` | Read the game's move-list frame data tables and turn names into notation |
+| `src/movename.cpp` | Which move a fighter is doing, from the game's own ids, and its name |
 | `src/ui.cpp` | Frame data panels, FRAME LAB options screen and layout editor, advanced window |
+| `src/aioptions.cpp`, `src/aimodel.cpp` | The recordings inside the game's AI OPTIONS (texts and values are host-tested) |
+| `src/gameinput.cpp`, `src/glyphs.cpp`, `src/padicons.cpp` | Input of the mod's menus and the button prompts of the device in use |
+| `src/resetkeys.cpp`, `src/resetmodel.cpp` | RESET SHORTCUTS: the direction held with RESET sets the game's own reset options (which spot is host-tested) |
+| `src/hudframe.cpp`, `src/hudmodel.cpp`, `src/hittext.cpp` | The frame data inside the fight HUD (layout and numbers are host-tested) and the advantage in the hit text |
+| `src/dummyrec.cpp`, `src/recmix.cpp`, `src/recui.cpp` | Dummy recordings: recording and playing inputs, choosing what plays next (host-tested), the box under the health bars |
 | `src/framecells.cpp` | The advanced panel's per-frame cells and runs (host-tested) |
+| `src/playerselect.cpp`, `src/pickmodel.cpp`, `src/quickload.cpp`, `src/script.cpp` | PLAYER SELECT submenu: its rows, the picking (host-tested), loading the fight again, calls into the game's menu scripts |
 | `src/pausemenu.cpp`, `src/pmpatch.cpp` | The FRAME LAB row in the practice pause menu (the edit table is host-tested) |
 | `src/revnorm.cpp`, `src/revnorm_names.cpp` | Basic attacks as reversal / wake-up choices for the practice dummy |
 | `src/boxes.cpp` | Hitbox and hurtbox drawing |
-| `src/buffer.cpp` | XInput hook: extended input buffer, menu input capture |
+| `src/buffer.cpp`, `src/latepress.cpp` | XInput hook: extended input buffer (which presses to repeat is host-tested), menu input capture |
 | `src/dinput_block.cpp` | Blocks keyboard input to the game while the menu is open |
 | `src/screenshot.cpp` | Back-buffer PNG screenshots |
 | `src/bot.cpp` | Scripted test input and diagnostics (command file), practice mode only |
@@ -162,7 +214,7 @@ The mod was split into four areas, each weighted by how much of the work it repr
 ### Each project
 
 **IJ2 Frame Lab (about 80%)**
-- All frame data logic in `src/game.cpp`, and the move-list reader and notation in `src/movelist.cpp`.
+- All frame data logic in `src/game.cpp`, and the move-list reader and notation in `src/movelist.cpp`, `src/movelist_names.cpp` and `src/movename.cpp`.
 - Most of the game integration in `src/ij2.cpp`:
   - The 8 collision signatures (hitboxes, hurtboxes, projectiles, strike tests).
   - Every data offset the mod reads, for example character identity, move IDs and frame state, special move names, game mode, pause state, the projectile armed flag and the move-list tables.
@@ -171,7 +223,7 @@ The mod was split into four areas, each weighted by how much of the work it repr
 - The input buffer and menu capture (XInput), the DirectInput keyboard block, and the hot-reloading loader.
 
 **I2Hook by ermaccer (about 7.5%)**
-- 11 of the mod's 21 function signatures are taken from I2Hook's `plugin/PatternSolver.cpp`. They cover:
+- 11 of the mod's 37 function signatures are taken from I2Hook's `plugin/PatternSolver.cpp`. They cover:
   - The game tick (`MKProcDispatch`).
   - GameInfo and player info / object lookup.
   - Object positions, bones and names.
@@ -197,9 +249,9 @@ Non-blank source lines compiled into the mod:
 
 | Project | Lines | Share |
 |---|---|---|
-| Dear ImGui | 47,635 | 81.1% |
-| IJ2 Frame Lab | 8,122 | 13.8% |
-| MinHook | 2,949 | 5.0% |
+| Dear ImGui | 47,635 | 75.8% |
+| IJ2 Frame Lab | 12,229 | 19.5% |
+| MinHook | 2,949 | 4.7% |
 | I2Hook (signatures and hook, inside `src/ij2.cpp`) | 20 | 0.03% |
 | Ultimate ASI Loader | Ships separately | n/a |
 
