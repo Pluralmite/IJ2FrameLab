@@ -7,6 +7,7 @@
 #include "pausemenu.h"
 #include "pickmodel.h"
 #include "playerselect.h"
+#include "replay.h"
 #include "revnorm.h"
 #include "script.h"
 #include "MinHook.h"
@@ -212,6 +213,7 @@ static void h_RunItem() {
         if (script::Run(Hash("JumpToReplayMenu"), {})) return;   // unloads the pause menu, then starts another mode: no question first
         g_phase = Phase::Idle;
     }
+    if (!g_down && rp::Row((uint32_t)script::Arg(0))) return;
     if (g_allowed && !g_down && psel::Row((uint32_t)script::Arg(0))) return;
     if (g_allowed && !g_down && (uint32_t)script::Arg(0) == pm::kRowFunction) pm::RowStarted();
     o_RunItem();

@@ -98,6 +98,7 @@ uintptr_t GetObj(int plr);
 // Pause / step (implemented with the game's own dispatch freeze)
 void SetFrozen(bool f);
 bool Frozen();
+void ApplyFreeze();                 // game thread, right after SetFrozen: now, not a frame later
 void LocLog(int lines);   // diagnostics: log the next N text lookups
 void StepOnce();
 void PollStep();                    // call from the render thread too (step must work while frozen)

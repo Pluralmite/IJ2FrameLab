@@ -1,6 +1,7 @@
 #include "quickload.h"
 #include "dummyrec.h"
 #include "bot.h"
+#include "replay.h"
 #include "revnorm.h"
 #include "config.h"
 #include "memory.h"
@@ -38,7 +39,7 @@ bool GameReallyInFront();   // dllmain.cpp
 
 namespace bot {
 
-struct Step { enum K { Pad, Wait, WaitFree, Mark, Reload, Dump, RPad, RWait, Rec, Find, Geo, Peek, Names, PtrScan, Sweep, Require, Scan, Poke, Shot, DRec, Freeze, RKey, RClick, QL } k; int frames = 0; int dir = 5; uint16_t buttons = 0; std::string text; };
+struct Step { enum K { Pad, Wait, WaitFree, Mark, Reload, Dump, RPad, RWait, Rec, Find, Geo, Peek, Names, PtrScan, Sweep, Require, Scan, Poke, Shot, DRec, Freeze, RKey, RClick, QL, Replay } k; int frames = 0; int dir = 5; uint16_t buttons = 0; std::string text; };
 
 static std::mutex g_mtx;
 static std::deque<Step> g_steps;
@@ -217,6 +218,7 @@ void PollCommandFile(const std::string& dir) {
         else if (cmd == "waitfree") { st.k = Step::WaitFree; st.frames = 600; ss >> st.frames; }
         else if (cmd == "mark") { st.k = Step::Mark; std::getline(ss, st.text); }
         else if (cmd == "drec" && g_cfg.testCommands) { st.k = Step::DRec; std::getline(ss, st.text); }   // dummy recordings, see drec::Command
+        else if (cmd == "rp" && g_cfg.testCommands) { st.k = Step::Replay; std::getline(ss, st.text); }   // match replay takeover, see rp::Command
         else if (cmd == "ql" && g_cfg.testCommands) { st.k = Step::QL; std::getline(ss, st.text); }   // ql <stage|-> <p1|-> <p2|->: load the fight again (pause menu open)
         else if (cmd == "freeze" && g_cfg.testCommands) { st.k = Step::Freeze; std::getline(ss, st.text); }   // freeze 0|1, as F5
         else if (cmd == "reload") { st.k = Step::Reload; }
@@ -439,7 +441,7 @@ void OnRenderFrame() {
     ULONGLONG now = GetTickCount64();
     while (!g_steps.empty()) {
         Step& s = g_steps.front();
-        bool rt = s.k == Step::QL || s.k == Step::DRec || s.k == Step::Freeze || s.k == Step::RPad || s.k == Step::RWait || s.k == Step::RKey || s.k == Step::RClick || s.k == Step::Dump || s.k == Step::Mark || s.k == Step::Shot || s.k == Step::Reload || s.k == Step::Find || s.k == Step::Peek || s.k == Step::Poke ||
+        bool rt = s.k == Step::Replay || s.k == Step::QL || s.k == Step::DRec || s.k == Step::Freeze || s.k == Step::RPad || s.k == Step::RWait || s.k == Step::RKey || s.k == Step::RClick || s.k == Step::Dump || s.k == Step::Mark || s.k == Step::Shot || s.k == Step::Reload || s.k == Step::Find || s.k == Step::Peek || s.k == Step::Poke ||
                   s.k == Step::Sweep || s.k == Step::Require || s.k == Step::Scan;
         if (!rt || (g_stepStarted && !g_rtStarted)) return;   // a frame-based step is running
         if (s.k == Step::Mark) { LogMark(s.text); g_steps.pop_front(); continue; }
@@ -449,6 +451,7 @@ void OnRenderFrame() {
             for (std::string* x : {&r.stage, &r.p1, &r.p2}) if (*x == "-") x->clear();
             Log("bot: ql %s", ql::Start(r) ? "started" : "not possible now"); g_steps.pop_front(); continue;
         }
+        if (s.k == Step::Replay) { rp::Command(s.text); g_steps.pop_front(); continue; }
         if (s.k == Step::DRec) { drec::Command(s.text); g_steps.pop_front(); continue; }
         if (s.k == Step::Shot) { shot::Request(s.text == "menus"); g_steps.pop_front(); continue; }
         if (s.k == Step::Reload) { g_reloadRequested = true; g_steps.clear(); break; }

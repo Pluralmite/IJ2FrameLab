@@ -13,6 +13,7 @@
 #include "log.h"
 #include "MinHook.h"
 #include "resetkeys.h"
+#include "replay.h"
 #include "revnorm.h"
 #include "trace.h"
 #include "bot.h"
@@ -623,13 +624,14 @@ std::string CharName(uintptr_t info) {
     }
     return n;
 }
+static const int kFreezeReason = 7;   // GI+14 while our own freeze / frame step holds the fight
 // GameInfo+0x10: 1 while the game's pause menu is open (found by diffing memory paused vs running)
 bool GamePaused() {
     // GI+0x10 = paused, GI+0x14 = why: 0x200 pause menu ... 7 = halted by our own freeze / frame step
     // (F5 / F6), which must keep the overlay visible
     uintptr_t gi = GameInfo();
     if (!gi || mem::ReadOr<int>(gi + 0x10, 0) == 0) return false;
-    return mem::ReadOr<int>(gi + 0x14, 0) != 7 && !g_frozen.load() && g_stepPending.load() == 0;
+    return mem::ReadOr<int>(gi + 0x14, 0) != kFreezeReason && !g_frozen.load() && g_stepPending.load() == 0;
 }
 
 uintptr_t GameInfo() {
@@ -1102,14 +1104,16 @@ static void h_ProcDispatch() {
 }
 
 static void h_Dispatch(uintptr_t ptr, int a2) {
-    // Ported from I2Hook's Dispatch_Hook "Freeze World" (ermaccer, plugin/Hooks.cpp)
-    int v = g_frozen ? a2 : mem::ReadOr<int>(ptr + 0x18, a2);
+    // The game's reasons to stand still are bits at +18; what applies them only asks whether there are any. The idea is I2Hook's Dispatch_Hook
+    // "Freeze World" (ermaccer, plugin/Hooks.cpp), which passes on whatever is in a2: 7 in practice, but 0 in a replay.
+    int v = g_frozen ? kFreezeReason : mem::ReadOr<int>(ptr + 0x18, a2);
     int cur = mem::ReadOr<int>(ptr + 0x14, v);
     if (cur == v) return;
     *(int*)(ptr + 0x14) = v;
     uintptr_t vt = *(uintptr_t*)ptr;
     ((DispatchFn)(*(uintptr_t*)(vt + 0xF8)))(ptr, v);
 }
+void ApplyFreeze() { if (const uintptr_t gi = GameInfo()) h_Dispatch(gi, 0); }
 
 // This function is a generic "set location" that other actors call too (e.g. Swamp Thing's train).
 // Only follow objects whose C++ class name contains "Camera".
@@ -1175,6 +1179,7 @@ static bool VerifyVtable(VtDef& v) {
 // ---- text lookup hook: gives the FRAME LAB pause-menu row its label (the game has no text for our item and would show BUG_ME)
 static std::atomic<int> g_locLog{0};
 static const wchar_t* h_Localize(const char* section, const char* key, const wchar_t* fallback, void* a4) {
+    if (const wchar_t* ours = rp::OnTextKey(key)) return ours;
     if (const wchar_t* ours = psel::OnTextKey(key)) return ours;
     if (const wchar_t* ours = pm::OnTextKey(section, key)) {
         if (g_locLog > 0) { --g_locLog; Log("loc: [%s, %s] -> ours", section ? section : "(null)", key); }
@@ -1247,6 +1252,7 @@ bool Init() {
         aiopt::InstallHooks();   // ... and their rows in AI OPTIONS
         ql::InstallHooks();      // the fight again with other characters or another stage
         rkeys::InstallHooks();   // RESET and a direction
+        rp::InstallHooks();      // taking over a fighter in a match replay
         hittext::InstallHooks();   // the advantage in the game's own hit text
         const int ctorSig[6] = {S_CollCtor0, S_CollCtor1, S_MeleeCtor, S_ProjCtor, S_PCICtor, S_ResCtor};
         if (vtOk == (int)(sizeof(g_vts) / sizeof(g_vts[0]))) {

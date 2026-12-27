@@ -265,8 +265,9 @@ void DrawLegendList(ImDrawList* dl, float sw, float sh, const Fonts& fonts) {
     for (int i = 0; i < 5; ++i) { Mark(pen, i, x + 1, y); pen.Text(x + 26, y, kMarks[i], 16, cLabel, 0, 0.8f); y += 28; }
 }
 
-void Draw(ImDrawList* dl, float sw, float sh, const GameState& g, const Names names[2], const Fonts& fonts, bool frozen) {
+void Draw(ImDrawList* dl, float sw, float sh, const GameState& g, const Names names[2], const Fonts& fonts, bool frozen, bool clock) {
     const Pen pen{dl, hudm::FitScreen(sw, sh), fonts};
+    const float dy = clock ? 74.f : 0.f;
     const hudm::Timeline t = hudm::TimelineFor(g.meter[0], g.meter[1]);
     const hudm::Lead lead = hudm::LeadFor(g, t.shown);
     const hudm::Centre c = hudm::CentreFor(g, t.shown);
@@ -279,19 +280,19 @@ void Draw(ImDrawList* dl, float sw, float sh, const GameState& g, const Names na
         const ImU32 col = AdvColor(c);
         float em = 36, w = pen.Width(v, em);
         if (w > 66) { em *= 66 / w; w = 66; }
-        Glow(pen, 960, 48, 76, 48, 190);
-        pen.Text(960, 53, v, em, col, 0.5f);
+        Glow(pen, 960, 48 + dy, 76, 48, 190);
+        pen.Text(960, 53 + dy, v, em, col, 0.5f);
         const ImU32 soft = IM_COL32(223, 232, 240, 255);
-        if (c.kd) pen.Text(960, 76, "KNOCKDOWN", 13, soft, 0.5f);
-        else pen.Text(960, 76, c.blocked ? "ON BLOCK" : "ON HIT", 14.5f, soft, 0.5f, 0.6f);
+        if (c.kd) pen.Text(960, 76 + dy, "KNOCKDOWN", 13, soft, 0.5f);
+        else pen.Text(960, 76 + dy, c.blocked ? "ON BLOCK" : "ON HIT", 14.5f, soft, 0.5f, 0.6f);
         if (c.first >= 0) {   // points to the fighter who acts first
             const float d = c.first == 0 ? -1.f : 1.f, x = 960 + d * (w * 0.5f + 7);
-            ImVec2 a = pen.P(x, 33), b = pen.P(x, 47), e = pen.P(x + d * 9.5f, 40);
+            ImVec2 a = pen.P(x, 33 + dy), b = pen.P(x, 47 + dy), e = pen.P(x + d * 9.5f, 40 + dy);
             if (d > 0) dl->AddTriangleFilled(a, e, b, col); else dl->AddTriangleFilled(a, b, e, col);
         }
     }
-    if (frozen) pen.Text(960, 132, "FROZEN", 16, cCyan, 0.5f, 2);
-    else if (g.cellsHeld && t.shown > 0) pen.Text(960, 128, "HOLDING", 11, cDim, 0.5f, 1.5f);
+    if (frozen) pen.Text(960, 132 + dy, "FROZEN", 16, cCyan, 0.5f, 2);
+    else if (g.cellsHeld && t.shown > 0) pen.Text(960, 128 + dy * 0.93f, "HOLDING", 11, cDim, 0.5f, 1.5f);
     if (frozen) LegendLine(pen, 262);
 
     // ---- raw values under the super meters

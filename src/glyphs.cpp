@@ -12,12 +12,15 @@ Family FamilyOf(const std::string& t) {
     return Family::Xbox;
 }
 
-std::string KeyLabel(const std::string& t) {   // spelled as on the game's own key symbols
+int KeyCode(const std::string& t) {
     const size_t i = t.find("[vk");
-    if (i == std::string::npos || i + 5 > t.size()) return "";
+    if (i == std::string::npos || i + 5 > t.size()) return 0;
     const std::string hex = t.substr(i + 3, 2);
-    if (hex.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos) return "";
-    const int vk = (int)strtol(hex.c_str(), nullptr, 16);
+    return hex.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos ? 0 : (int)strtol(hex.c_str(), nullptr, 16);
+}
+std::string KeyLabel(const std::string& t) {   // spelled as on the game's own key symbols
+    const int vk = KeyCode(t);
+    if (!vk) return "";
     if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) return std::string(1, (char)vk);
     if (vk >= 0x60 && vk <= 0x69) return "Num " + std::to_string(vk - 0x60);
     if (vk >= 0x70 && vk <= 0x87) return "F" + std::to_string(vk - 0x6F);
@@ -31,8 +34,8 @@ std::string KeyLabel(const std::string& t) {   // spelled as on the game's own k
 }
 
 std::string PadLabel(Family f, Button b) {
-    static const char* const xbox[] = {"A", "B", "X", "Y", "LB", "RB", "L3", "R3"};
-    static const char* const ps[] = {"CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "L1", "R1", "L3", "R3"};
+    static const char* const xbox[] = {"A", "B", "X", "Y", "LB", "RB", "L3", "R3", "BACK"};
+    static const char* const ps[] = {"CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "L1", "R1", "L3", "R3", "TOUCHPAD"};
     return b < Button::Count ? (f == Family::PlayStation ? ps : xbox)[(int)b] : "";
 }
 

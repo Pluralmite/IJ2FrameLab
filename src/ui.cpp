@@ -1,6 +1,7 @@
 #include "dummyrec.h"
 #include "ui.h"
 #include "pausemenu.h"
+#include "replay.h"
 #include "revnorm.h"
 #include "movelist.h"
 #include "config.h"
@@ -24,7 +25,7 @@
 #include "padicons.h"
 #include "recui.h"
 #include "hittext.h"
-#define IJ2FL_VERSION "1.2"
+#define IJ2FL_VERSION "1.3"
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -76,11 +77,12 @@ void UiHotkeys() {
     if (boxes) g_ui.showBoxes = !g_ui.showBoxes;
     if (meter) g_ui.showMeter = !g_ui.showMeter;
     if (ij2::Ready()) {
-        if (pause) ij2::SetFrozen(!ij2::Frozen());
-        if (step) ij2::StepOnce();
+        if (pause && !g_game.locked && !rp::Taken()) ij2::SetFrozen(!ij2::Frozen());   // practice and replays only, never a match
+        if (step && !g_game.locked && !rp::Taken()) ij2::StepOnce();
         const bool dev = g_cfg.testCommands && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
-        if (rec && !dev) drec::PressRecord();
-        if (trc && !dev) drec::PressPlay();
+        const bool replay = rp::Playing();
+        if (rec && !dev) replay ? rp::PressKey(1) : drec::PressRecord();
+        if (trc && !dev) replay ? rp::PressKey(2) : drec::PressPlay();
         if (rec && dev && !ij2::Recording()) ij2::StartRecording(g_ui.recTicks, g_ui.recLabel);
         if (trc && dev) UiStartTrace();
         if (mtr && dev) ij2::ArmMeleeTrace();
@@ -621,7 +623,7 @@ static void DrawFrameHud(float sw, float sh) {
         if (ms.valid && ms.off) names[p].type = movelist::TypeName(ms.offType);
         if (names[p].move.empty() && !pm.segs.empty() && (pm.inMove || ms.valid)) names[p].move = pm.segs.back().name;
     }
-    hudf::Draw(ImGui::GetBackgroundDrawList(), sw, sh, g_game, names, HudFonts(), g_game.paused || ij2::Frozen());
+    hudf::Draw(ImGui::GetBackgroundDrawList(), sw, sh, g_game, names, HudFonts(), (g_game.paused || ij2::Frozen()) && !rp::Taken(), rp::Playing());
 }
 
 static void DrawMeterPanel(float sw, float sh) {
@@ -1761,18 +1763,18 @@ void UiDraw(float sw, float sh) {
         static uint64_t lastFrame = 0;
         static ULONGLONG lastAdvance = 0;
         ULONGLONG now = GetTickCount64();
-        // practice mode only: anywhere else (versus, online, story, towers ...) the overlay stays off
-        bool practice = haveIJ2 && snap.gameMode == "practice_mode";
+        // practice mode and match replays only: anywhere else (versus, online, story, towers ...) the overlay stays off
+        const bool practice = haveIJ2 && snap.gameMode == "practice_mode", replay = haveIJ2 && rp::Playing();
         {
             static std::string lastMode = "?";
             if (haveIJ2 && snap.gameMode != lastMode) { lastMode = snap.gameMode; Log("ui: game mode '%s'", lastMode.c_str()); }
         }
         ibuf::SetAllowed(practice);
-        // test scripts may also drive menus (character select between practice sessions): no fight is running
-        // there. Any fight outside practice mode stays locked.
-        ibuf::SetBotMenus(haveIJ2 && snap.gameMode.empty() && !(snap.p[0].valid && snap.p[1].valid));
-        g_game.locked = haveIJ2 && !practice && !g_cfg.demo;
-        if (g_game.locked) g_game.lockReason = "Overlay off: practice mode only (" + (snap.gameMode.empty() ? std::string("menus") : snap.gameMode) + ")";
+        // test scripts may also drive menus (character select between practice sessions) and replays: no fight is running
+        // there. Any other fight outside practice mode stays locked.
+        ibuf::SetBotMenus(haveIJ2 && (replay || rp::MatchDecided() || !(snap.p[0].valid && snap.p[1].valid)));   // decided: the menu after a replay
+        g_game.locked = haveIJ2 && !practice && !replay && !g_cfg.demo;
+        if (g_game.locked) g_game.lockReason = "Overlay off: practice mode and replays only (" + (snap.gameMode.empty() ? std::string("menus") : snap.gameMode) + ")";
         bool both = practice && snap.p[0].valid && snap.p[1].valid;
         pm::Tick(both, hideForPause, !psel::InSubmenu());   // FRAME LAB row in the practice pause menu
         revn::Tick(both);               // basic attacks as REVERSAL ATTACK choices
@@ -1781,9 +1783,10 @@ void UiDraw(float sw, float sh) {
         rkeys::Tick(both);
         aiopt::Tick(both);              // their rows in AI OPTIONS
         if (aiopt::TakeSave()) OptionsSave();
-        if (both && snap.frame != lastFrame) { lastFrame = snap.frame; lastAdvance = now; }
-        if (!both) lastAdvance = 0;
-        inFight = both && (hideForPause || ij2::Frozen() || (lastAdvance && now - lastAdvance < 1500));
+        const bool fight = both || (replay && snap.p[0].valid && snap.p[1].valid);
+        if (fight && snap.frame != lastFrame) { lastFrame = snap.frame; lastAdvance = now; }
+        if (!fight) lastAdvance = 0;
+        inFight = fight && (hideForPause || ij2::Frozen() || (lastAdvance && now - lastAdvance < 1500));
         static int logged = -1;
         if ((int)inFight != logged) {
             logged = inFight;
@@ -1932,7 +1935,8 @@ void UiDraw(float sw, float sh) {
     }
     if (!hideMenus) {
         std::string st = shot::Status();
-        if (inFight && !hideForPause) recui::DrawBox(ImGui::GetBackgroundDrawList(), sw, sh, drec::GetView(), HudFonts());   // recording the dummy / random playback
+        if (inFight && !hideForPause && rp::Playing()) recui::DrawTakeover(ImGui::GetBackgroundDrawList(), sw, sh, rp::GetView(), HudFonts());
+        else if (inFight && !hideForPause) recui::DrawBox(ImGui::GetBackgroundDrawList(), sw, sh, drec::GetView(), HudFonts());   // recording the dummy / random playback
         if (!st.empty()) {
             ImDrawList* fg = ImGui::GetForegroundDrawList();
             ImFont* f = g_uiFont ? g_uiFont : ImGui::GetFont();

@@ -1,6 +1,7 @@
 // IJ2FrameLab - live frame meter and hit/hurt shape overlay for Injustice 2 (PC)
 // Loaded by Ultimate ASI Loader (dinput8.dll) from Binaries\Retail.
 #include <windows.h>
+#include <atomic>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <string>
@@ -25,6 +26,7 @@
 #include "ij2.h"
 #include "trace.h"
 #include "bot.h"
+#include "replay.h"
 #include "movelist.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -51,6 +53,31 @@ static HwndFn o_GetForegroundWindow = nullptr, o_GetActiveWindow = nullptr, o_Ge
 static HWND WINAPI h_GetForegroundWindow() { return (bot::Running() && g_hwnd) ? g_hwnd : o_GetForegroundWindow(); }
 static HWND WINAPI h_GetActiveWindow() { return (bot::Running() && g_hwnd) ? g_hwnd : o_GetActiveWindow(); }
 static HWND WINAPI h_GetFocus() { return (bot::Running() && g_hwnd) ? g_hwnd : o_GetFocus(); }
+// The game reads the keys, the mouse and the pads also while another window is in front. On a computer where tests run (TestCommands=1) somebody works
+// or plays in that other window: nothing of that reaches the game then, and the game does not touch the mouse or come to the front.
+bool KeysAreForOthers() { return g_cfg.testCommands && !g_stopping && g_hwnd && o_GetForegroundWindow && o_GetForegroundWindow() != g_hwnd; }
+using KeyFn = SHORT(WINAPI*)(int);
+using CursorFn = BOOL(WINAPI*)(LPPOINT);
+static KeyFn o_GetAsyncKeyState = nullptr, o_GetKeyState = nullptr;
+static CursorFn o_GetCursorPos = nullptr;
+static SHORT WINAPI h_GetAsyncKeyState(int k) { return KeysAreForOthers() ? 0 : o_GetAsyncKeyState(k); }
+static SHORT WINAPI h_GetKeyState(int k) { return KeysAreForOthers() ? 0 : o_GetKeyState(k); }
+static BOOL WINAPI h_GetCursorPos(LPPOINT p) {
+    static POINT last{};
+    if (p && KeysAreForOthers()) { *p = last; return TRUE; }
+    const BOOL ok = o_GetCursorPos(p);
+    if (ok && p) last = *p;
+    return ok;
+}
+using ClipFn = BOOL(WINAPI*)(const RECT*);
+using MoveFn = BOOL(WINAPI*)(int, int);
+using FrontFn = BOOL(WINAPI*)(HWND);
+static ClipFn o_ClipCursor = nullptr;
+static MoveFn o_SetCursorPos = nullptr;
+static FrontFn o_SetForegroundWindow = nullptr;
+static BOOL WINAPI h_ClipCursor(const RECT* r) { return KeysAreForOthers() && r ? TRUE : o_ClipCursor(r); }
+static BOOL WINAPI h_SetCursorPos(int x, int y) { return KeysAreForOthers() ? TRUE : o_SetCursorPos(x, y); }
+static BOOL WINAPI h_SetForegroundWindow(HWND w) { return KeysAreForOthers() && w == g_hwnd ? TRUE : o_SetForegroundWindow(w); }
 static void FocusSpoofTick() {
     static bool was = false;
     bool now = bot::Running();
@@ -71,6 +98,7 @@ static LRESULT CALLBACK HookedWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         // while the bot drives the game, don't let it see that it lost focus
         if ((msg == WM_ACTIVATEAPP && !w) || (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) || msg == WM_KILLFOCUS) return 0;
     }
+    if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && KeysAreForOthers()) return 0;
     if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && w == VK_F10) return 0;   // F10 is ours; Windows would hold the game for its window menu
     static int kbLogged = 0;
     if (msg == WM_KEYDOWN && kbLogged < 3 && w != VK_F1 && (w < VK_F1 || w > VK_F12)) { kbLogged++; Log("input: keyboard key down %02X", (unsigned)w); }
@@ -329,6 +357,14 @@ static DWORD WINAPI InitThread(LPVOID) {
     MH_CreateHookApi(L"user32", "GetForegroundWindow", (LPVOID)h_GetForegroundWindow, (LPVOID*)&o_GetForegroundWindow);
     MH_CreateHookApi(L"user32", "GetActiveWindow", (LPVOID)h_GetActiveWindow, (LPVOID*)&o_GetActiveWindow);
     MH_CreateHookApi(L"user32", "GetFocus", (LPVOID)h_GetFocus, (LPVOID*)&o_GetFocus);
+    if (g_cfg.testCommands) {
+        MH_CreateHookApi(L"user32", "GetAsyncKeyState", (LPVOID)h_GetAsyncKeyState, (LPVOID*)&o_GetAsyncKeyState);
+        MH_CreateHookApi(L"user32", "GetKeyState", (LPVOID)h_GetKeyState, (LPVOID*)&o_GetKeyState);
+        MH_CreateHookApi(L"user32", "GetCursorPos", (LPVOID)h_GetCursorPos, (LPVOID*)&o_GetCursorPos);
+        MH_CreateHookApi(L"user32", "ClipCursor", (LPVOID)h_ClipCursor, (LPVOID*)&o_ClipCursor);
+        MH_CreateHookApi(L"user32", "SetCursorPos", (LPVOID)h_SetCursorPos, (LPVOID*)&o_SetCursorPos);
+        MH_CreateHookApi(L"user32", "SetForegroundWindow", (LPVOID)h_SetForegroundWindow, (LPVOID*)&o_SetForegroundWindow);
+    }
     MH_EnableHook(MH_ALL_HOOKS);
     Log("DXGI Present/ResizeBuffers hooked");
     return 0;
@@ -353,6 +389,7 @@ extern "C" __declspec(dllexport) int CoreStop() {
         g_reloadRequested = false;
         return 0;
     }
+    rp::Shutdown();                        // first: giving control back needs the hooks and a running game
     ij2::SetFrozen(false);
     g_stopping = true;                     // hooks become pass-through immediately
     pm::Shutdown();   // put the pause-menu script back before our text hook goes away

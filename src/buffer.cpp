@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 
+bool KeysAreForOthers();   // dllmain.cpp: a computer where tests run, and another window is in front
+
 namespace ibuf {
 
 bool g_enabled = false;
@@ -138,6 +140,7 @@ static DWORD WINAPI h_XGetState(DWORD idx, XINPUT_STATE* st) {
     DWORD phys;
     if (!PhysSlot(idx, phys)) { ReportPad(idx, false, nullptr); return ERROR_DEVICE_NOT_CONNECTED; }
     DWORD r = o_XGetState(phys, st);
+    if (st && r == ERROR_SUCCESS && KeysAreForOthers()) memset(&st->Gamepad, 0, sizeof(st->Gamepad));
     if (st) {
         if (!bot::Running()) {
             ReportPad(idx, r == ERROR_SUCCESS, &st->Gamepad);

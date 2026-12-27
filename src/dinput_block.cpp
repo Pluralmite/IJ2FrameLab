@@ -11,6 +11,8 @@
 #include "MinHook.h"
 #include "log.h"
 
+bool KeysAreForOthers();   // dllmain.cpp: a computer where tests run, and another window is in front
+
 namespace dib {
 
 static std::atomic<bool> g_block{false};
@@ -39,13 +41,19 @@ static bool IsKeyboard(void* dev, int wide) {
 template <int W>
 static HRESULT STDMETHODCALLTYPE h_state(void* dev, DWORD cb, LPVOID data) {
     HRESULT hr = o_state[W](dev, cb, data);
-    if (SUCCEEDED(hr) && g_block && data && cb == 256) memset(data, 0, 256);   // keyboard state: all keys up
+    if (SUCCEEDED(hr) && data && cb == 256 && (g_block || KeysAreForOthers())) memset(data, 0, 256);   // keyboard state: all keys up
+    if (SUCCEEDED(hr) && data && (cb == sizeof(DIMOUSESTATE) || cb == sizeof(DIMOUSESTATE2)) && KeysAreForOthers()) memset(data, 0, cb);
+    if (SUCCEEDED(hr) && data && (cb == sizeof(DIJOYSTATE) || cb == sizeof(DIJOYSTATE2)) && KeysAreForOthers()) {   // a pad: no button, no direction
+        auto* j = (DIJOYSTATE*)data;
+        memset(j->rgdwPOV, 0xFF, sizeof(j->rgdwPOV));
+        memset(j->rgbButtons, 0, cb == sizeof(DIJOYSTATE) ? sizeof(j->rgbButtons) : 128);
+    }
     return hr;
 }
 template <int W>
 static HRESULT STDMETHODCALLTYPE h_data(void* dev, DWORD cbObj, LPDIDEVICEOBJECTDATA data, LPDWORD inOut, DWORD flags) {
     HRESULT hr = o_data[W](dev, cbObj, data, inOut, flags);
-    if (SUCCEEDED(hr) && g_block && data && inOut && *inOut && cbObj >= sizeof(DIDEVICEOBJECTDATA) && IsKeyboard(dev, W)) {
+    if (SUCCEEDED(hr) && data && inOut && *inOut && cbObj >= sizeof(DIDEVICEOBJECTDATA) && (g_block || KeysAreForOthers()) && IsKeyboard(dev, W)) {
         // drop key-downs, keep key-ups (so nothing stays stuck down in the game)
         DWORD kept = 0;
         for (DWORD i = 0; i < *inOut; ++i) {
